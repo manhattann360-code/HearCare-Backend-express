@@ -228,6 +228,220 @@ screeningRouter.post('/screening/evaluate', optionalUser, validate(evaluateSchem
   });
 });
 
+const AUDIOGRAM_FREQS = [125, 250, 500, 1000, 2000, 4000, 6000, 8000] as const;
+const PTA4_FREQS = ['500', '1000', '2000', '4000'] as const;
+
+const thresholdsSchema = z.object({
+  '125': z.number().min(0).max(110),
+  '250': z.number().min(0).max(110),
+  '500': z.number().min(0).max(110),
+  '1000': z.number().min(0).max(110),
+  '2000': z.number().min(0).max(110),
+  '4000': z.number().min(0).max(110),
+  '6000': z.number().min(0).max(110),
+  '8000': z.number().min(0).max(110),
+});
+
+const audiometryBodySchema = z.object({
+  leftThresholds: thresholdsSchema,
+  rightThresholds: thresholdsSchema,
+  leftNoResponse: z.record(z.boolean()).optional(),
+  rightNoResponse: z.record(z.boolean()).optional(),
+  redFlags: z.array(z.string()).optional(),
+  ambientNoiseDb: z.number().min(10).max(120),
+  ambientNoiseZone: z.enum(['quiet', 'moderate', 'noisy']),
+  headphoneProfile: z.enum(['in_ear_wired', 'bluetooth_earbuds', 'over_ear']),
+  falsePositives: z.number().min(0).max(100).default(0),
+  profile: z
+    .object({
+      name: z.string().max(100).default(''),
+      age: z.number().int().min(1).max(120).nullable().optional(),
+      relation: z.enum(['self', 'family', 'child']).default('self'),
+    })
+    .optional(),
+  guestId: z.string().optional(),
+});
+
+type AudiometryBody = z.infer<typeof audiometryBodySchema>;
+
+function round1(v: number): number {
+  return Math.round(v * 10) / 10;
+}
+
+function calcPta4(t: Record<string, number>): number {
+  const sum = PTA4_FREQS.reduce((acc, k) => acc + (t[k] ?? 0), 0);
+  return round1(sum / PTA4_FREQS.length);
+}
+
+function getWhoGrade(better: number, worse: number) {
+  if (better < 20 && worse >= 35) return 'unilateral' as const;
+  if (better < 20) return 'normal' as const;
+  if (better < 35) return 'mild' as const;
+  if (better < 50) return 'moderate' as const;
+  if (better < 65) return 'moderately_severe' as const;
+  if (better < 80) return 'severe' as const;
+  return 'profound' as const;
+}
+
+// POST /api/v1/screening/audiometry
+screeningRouter.post('/screening/audiometry', optionalUser, validate(audiometryBodySchema), async (req, res) => {
+  const lang = reqLang(req);
+  const body = req.body as AudiometryBody;
+  const redFlags = body.redFlags ?? [];
+  const hasRedFlags = redFlags.length > 0;
+
+  const leftPta4 = calcPta4(body.leftThresholds);
+  const rightPta4 = calcPta4(body.rightThresholds);
+  const betterEarPta4 = round1(Math.min(leftPta4, rightPta4));
+  const worseEarPta4 = round1(Math.max(leftPta4, rightPta4));
+  const whoGrade = getWhoGrade(betterEarPta4, worseEarPta4);
+
+  const asymmetryDetected =
+    Math.abs(leftPta4 - rightPta4) >= 15 ||
+    AUDIOGRAM_FREQS.some(
+      (hz) => Math.abs((body.leftThresholds[String(hz) as keyof typeof body.leftThresholds] ?? 0) - (body.rightThresholds[String(hz) as keyof typeof body.rightThresholds] ?? 0)) >= 25,
+    );
+
+  const highFreqDropDetected = (['4000', '6000', '8000'] as const).some(
+    (k) => body.leftThresholds[k] >= 30 || body.rightThresholds[k] >= 30,
+  );
+
+  const reliability =
+    body.falsePositives >= 5
+      ? 'low'
+      : body.falsePositives >= 2 || body.ambientNoiseZone !== 'quiet'
+        ? 'moderate'
+        : 'high';
+
+  const maxSpeechFreqDb = Math.max(
+    ...PTA4_FREQS.flatMap((k) => [body.leftThresholds[k], body.rightThresholds[k]]),
+  );
+
+  const isPass =
+    !hasRedFlags &&
+    betterEarPta4 < 20 &&
+    worseEarPta4 < 25 &&
+    !asymmetryDetected &&
+    maxSpeechFreqDb < 30;
+
+  const result: 'pass' | 'refer' = isPass ? 'pass' : 'refer';
+
+  let severity: 'low_risk' | 'mild_moderate' | 'significant' = 'low_risk';
+  if (hasRedFlags || worseEarPta4 >= 35 || asymmetryDetected) {
+    severity = 'significant';
+  } else if (!isPass || highFreqDropDetected) {
+    severity = 'mild_moderate';
+  }
+
+  const recommendations: string[] = [];
+  if (lang === 'sw') {
+    if (hasRedFlags) {
+      recommendations.push('Una dalili za dharura (kupoteza kusikia ghafla au maumivu/usaha). Tafadhali muone daktari wa ENT au mtaalamu wa kusikia leo haraka iwezekanavyo.');
+    } else if (isPass && !highFreqDropDetected) {
+      recommendations.push('Kipimo chako cha awali cha mawimbi ya sauti kiko ndani ya kiwango cha kawaida katika masikio yote mawili.');
+      recommendations.push('Endelea kulinda masikio yako dhidi ya sauti kubwa kupita kiasi na fanya uchunguzi wa kawaida mara moja kwa mwaka.');
+    } else {
+      if (asymmetryDetected) {
+        recommendations.push('Kuna tofauti kubwa ya usikivu kati ya sikio la kushoto na la kulia. Ni muhimu kufanyiwa uchunguzi wa kliniki na mtaalamu wa ENT au audiologist.');
+      }
+      if (betterEarPta4 >= 20 || worseEarPta4 >= 25) {
+        recommendations.push('Wastani wako wa awali unaonyesha dalili za kupungua kwa usikivu. Weka miadi kwa kipimo rasmi cha kliniki (PTA).');
+      }
+      if (highFreqDropDetected) {
+        recommendations.push('Kuna kupungua kwa usikivu kwenye sauti za juu (4000–8000 Hz), jambo linaloweza kusababishwa na kelele au uchovu wa sikio la ndani.');
+      }
+    }
+    if (reliability === 'low') {
+      recommendations.push('Kiwango cha uhakika kilikuwa cha chini kutokana na kubonyeza kabla ya sauti au kelele ya mazingira. Jaribu tena kwenye chumba tulivu.');
+    }
+  } else {
+    if (hasRedFlags) {
+      recommendations.push('You reported urgent ear symptoms (sudden hearing loss or severe ear pain/drainage). Please see an ENT doctor or audiologist immediately today.');
+    } else if (isPass && !highFreqDropDetected) {
+      recommendations.push('Your pure-tone screening thresholds are within the normal screening range in both ears.');
+      recommendations.push('Keep protecting your ears from loud noise and repeat a routine check once a year.');
+    } else {
+      if (asymmetryDetected) {
+        recommendations.push('A noticeable difference was detected between your left and right ears. Prompt clinical evaluation by an audiologist or ENT specialist is recommended.');
+      }
+      if (betterEarPta4 >= 20 || worseEarPta4 >= 25) {
+        recommendations.push('Your screening average indicates possible hearing loss. Book a diagnostic pure-tone audiometry (PTA) visit with a verified audiologist.');
+      }
+      if (highFreqDropDetected) {
+        recommendations.push('Reduced sensitivity was noted at high pitches (4000–8000 Hz), which can affect clarity in noisy rooms and warrants ear protection and professional review.');
+      }
+    }
+    if (reliability === 'low') {
+      recommendations.push('Test reliability was marked low due to early taps or background noise. Consider re-testing in a quieter room.');
+    }
+  }
+
+  const disclaimer = {
+    en: 'Screening estimates hearing level using consumer transducers (Estimated Screening dB HL) and does not replace a diagnostic clinical audiogram.',
+    sw: 'Kipimo hiki cha awali kinatumia makadirio ya dB HL kupitia spika za kawaida na si mbadala wa kipimo rasmi cha kliniki.',
+  }[lang];
+
+  const profileInfo = {
+    name: body.profile?.name?.trim() || 'HearCare Patient',
+    age: body.profile?.age ?? null,
+    relation: body.profile?.relation ?? 'self',
+  };
+
+  const audiometryData = {
+    frequencies: [...AUDIOGRAM_FREQS],
+    leftThresholds: body.leftThresholds,
+    rightThresholds: body.rightThresholds,
+    leftNoResponse: body.leftNoResponse ?? {},
+    rightNoResponse: body.rightNoResponse ?? {},
+    leftPta4,
+    rightPta4,
+    betterEarPta4,
+    worseEarPta4,
+    whoGrade,
+    asymmetryDetected,
+    highFreqDropDetected,
+    ambientNoiseDb: body.ambientNoiseDb,
+    ambientNoiseZone: body.ambientNoiseZone,
+    headphoneProfile: body.headphoneProfile,
+    reliability,
+    falsePositives: body.falsePositives,
+    totalSteps: AUDIOGRAM_FREQS.length * 2,
+    featureTier: 'free' as const,
+  };
+
+  const doc = await ScreeningResult.create({
+    user: req.userId || null,
+    guestId: body.guestId || null,
+    testType: 'audiometry',
+    totalScore: Math.round(betterEarPta4),
+    result,
+    severity,
+    recommendations,
+    hasRedFlags,
+    profile: profileInfo,
+    audiometry: audiometryData,
+    completedAt: new Date(),
+  });
+
+  res.json({
+    data: {
+      id: doc._id.toString(),
+      testType: 'audiometry',
+      totalScore: Math.round(betterEarPta4),
+      maxScore: 90,
+      result,
+      severity,
+      hasRedFlags,
+      profile: profileInfo,
+      audiometry: audiometryData,
+      disclaimer,
+      recommendations,
+      completedAt: doc.completedAt.toISOString(),
+      canBookDirectly: !isPass,
+    },
+  });
+});
+
 // GET /api/v1/me/passport - The Patient's Hearing Passport
 screeningRouter.get('/me/passport', requireUser, async (req, res) => {
   const lang = reqLang(req);
@@ -245,28 +459,28 @@ screeningRouter.get('/me/passport', requireUser, async (req, res) => {
 
   const passportNumber = `TZ-HC-${user._id.toString().slice(-6).toUpperCase()}`;
 
+  const mapScreeningItem = (s: any) => ({
+    id: s._id.toString(),
+    testType: s.testType || 'questionnaire',
+    result: s.result,
+    totalScore: s.totalScore ?? 0,
+    maxScore: s.testType === 'audiometry' ? 90 : 40,
+    severity: s.severity,
+    hasRedFlags: Boolean(s.hasRedFlags),
+    completedAt: s.completedAt.toISOString(),
+    recommendations: s.recommendations ?? [],
+    profile: s.profile ?? null,
+    audiometry: s.audiometry ?? null,
+  });
+
   res.json({
     data: {
       passportNumber,
       holderName: user.name || 'HearCare Patient',
       phone: user.phone,
       totalScreenings: screenings.length,
-      latestScreening: screenings[0]
-        ? {
-            id: screenings[0]._id.toString(),
-            result: screenings[0].result,
-            totalScore: screenings[0].totalScore,
-            completedAt: screenings[0].completedAt.toISOString(),
-            recommendations: screenings[0].recommendations,
-          }
-        : null,
-      screeningHistory: screenings.map((s) => ({
-        id: s._id.toString(),
-        result: s.result,
-        totalScore: s.totalScore,
-        severity: s.severity,
-        completedAt: s.completedAt.toISOString(),
-      })),
+      latestScreening: screenings[0] ? mapScreeningItem(screenings[0]) : null,
+      screeningHistory: screenings.map(mapScreeningItem),
       appointments: appointments.map((a) => appointmentDto(a, lang)),
       medicalNotice: {
         en: 'Your hearing history travels with you. Show this digital passport to your audiologist or ENT specialist during appointments.',

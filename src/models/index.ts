@@ -268,21 +268,74 @@ const screeningResultSchema = new Schema(
   {
     user: { type: Schema.Types.ObjectId, ref: 'User', default: null, index: true },
     guestId: { type: String, default: null, index: true },
+    testType: { type: String, enum: ['questionnaire', 'audiometry'], default: 'questionnaire' },
     answers: {
       type: [{ _id: false, questionId: String, answer: String, score: Number }],
       default: [],
     },
-    totalScore: { type: Number, required: true },
+    totalScore: { type: Number, default: 0 },
     result: { type: String, enum: ['pass', 'refer'], required: true },
     severity: { type: String, enum: ['low_risk', 'mild_moderate', 'significant'], default: 'low_risk' },
     recommendations: { type: [String], default: [] },
     hasRedFlags: { type: Boolean, default: false },
+    profile: {
+      type: {
+        _id: false,
+        name: { type: String, default: '' },
+        age: { type: Number, default: null },
+        relation: { type: String, enum: ['self', 'family', 'child'], default: 'self' },
+      },
+      default: null,
+    },
+    audiometry: { type: Schema.Types.Mixed, default: null },
     completedAt: { type: Date, default: Date.now },
   },
   opts,
 );
 export const ScreeningResult = model('ScreeningResult', screeningResultSchema);
 
+/* ---------------- SpecialistApplication ---------------- */
+const specialistApplicationSchema = new Schema(
+  {
+    status: {
+      type: String,
+      enum: ['pending', 'approved', 'rejected'],
+      default: 'pending',
+      index: true,
+    },
+    name: { type: String, required: true, trim: true },
+    title: { type: String, default: 'Audiologist', trim: true },
+    contactPhone: { type: String, required: true, trim: true, index: true },
+    photoUrl: { type: String, default: null },
+    gender: { type: String, enum: ['female', 'male', 'unspecified'], default: 'unspecified' },
+    yearsExperience: { type: Number, default: 0, min: 0, max: 70 },
+    languages: { type: [String], default: ['en', 'sw'] },
+    bio: L,
+    facilityName: { type: String, required: true, trim: true },
+    region: { type: Schema.Types.ObjectId, ref: 'Region', required: true },
+    district: { type: String, default: '', trim: true },
+    addressLine: { type: String, default: '', trim: true },
+    clinicPhone: { type: String, default: '', trim: true },
+    matchedClinic: { type: Schema.Types.ObjectId, ref: 'Clinic', default: null },
+    services: [{ type: Schema.Types.ObjectId, ref: 'Service' }],
+    slotMinutes: { type: Number, default: 60, min: 15, max: 120 },
+    weeklyHours: {
+      type: [{ _id: false, dayOfWeek: Number, start: String, end: String }],
+      default: [],
+    },
+    registrationNumber: { type: String, default: '', trim: true },
+    adminNotes: { type: String, default: '', trim: true },
+    rejectionReason: { type: String, default: '', trim: true },
+    reviewedAt: { type: Date, default: null },
+    reviewedBy: { type: Schema.Types.ObjectId, ref: 'AdminUser', default: null },
+    approvedAudiologist: { type: Schema.Types.ObjectId, ref: 'Audiologist', default: null },
+    submittedLanguage: { type: String, enum: ['en', 'sw'], default: 'en' },
+  },
+  opts,
+);
+specialistApplicationSchema.index({ status: 1, createdAt: -1 });
+export const SpecialistApplication = model('SpecialistApplication', specialistApplicationSchema);
+
 export const allModels = [
-  Region, Service, Topic, Clinic, Audiologist, Appointment, Article, User, AdminUser, OtpCode, RefreshToken, Notification, ScreeningResult,
+  Region, Service, Topic, Clinic, Audiologist, Appointment, Article, User, AdminUser, OtpCode, RefreshToken, Notification, ScreeningResult, SpecialistApplication,
 ];

@@ -1,13 +1,14 @@
 import { Router } from 'express';
+import multer from 'multer';
 import { z } from 'zod';
 import { isValidObjectId } from 'mongoose';
 import rateLimit from 'express-rate-limit';
 import { config } from '../config';
 import {
-  Appointment, Article, Audiologist, Notification, Region, RefreshToken, Service, Topic, User,
+  Appointment, Article, Audiologist, Notification, Region, RefreshToken, Service, SpecialistApplication, Topic, User,
 } from '../models';
-import { optionalUser, requireUser, validate } from '../middleware';
-import { AppError, badRequest, notFound } from '../utils/errors';
+import { optionalUser, requireUser, validate, zodToError } from '../middleware';
+import { AppError, badRequest, conflict, notFound } from '../utils/errors';
 import { escapeRegex, loc, normalizePhone, reqLang } from '../utils/text';
 import { addDays, eatDateString, isDateString, daysBetween, slotLabel } from '../utils/time';
 import * as auth from '../services/auth';
@@ -18,7 +19,9 @@ import {
 import {
   appointmentDto, articleDetail, articleSummary, audiologistDetail, audiologistSummary,
 } from '../services/dto';
-import { streamImage } from '../services/media';
+import { toRelativeMedia } from '../services/content';
+import { saveImage, streamImage } from '../services/media';
+import { safeSms } from '../services/sms';
 
 export const publicRouter = Router();
 export const mediaRouter = Router();
@@ -418,6 +421,156 @@ publicRouter.get('/articles/:slugOrId', async (req, res) => {
   if (!a) throw notFound('Article not found.');
   res.json(ok(articleDetail(a, reqLang(req))));
 });
+
+/* ------------------------------ specialist applications ------------------------------ */
+const applicationLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  limit: config.NODE_ENV === 'test' ? 1000 : 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const appPhotoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (_r, f, cb) => cb(null, /^image\/(jpeg|png|webp)$/.test(f.mimetype)),
+});
+
+const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use time like 09:00');
+const specialistAppPublicSchema = z.object({
+  name: z.string().trim().min(2, 'Please enter your full name').max(100),
+  title: z.string().trim().min(2).max(60).default('Audiologist'),
+  contactPhone: z.string().trim().min(9, 'Please enter a valid contact phone number').max(20),
+  facilityName: z.string().trim().min(2, 'Please enter your hospital or clinic name').max(120),
+  regionId: z.string().refine(isValidObjectId, 'Please select a valid region'),
+  district: z.string().trim().max(80).default(''),
+  addressLine: z.string().trim().max(160).default(''),
+  clinicPhone: z.string().trim().max(25).default(''),
+  serviceIds: z
+    .array(z.string().refine(isValidObjectId, 'Invalid service selection'))
+    .min(1, 'Please select at least one service'),
+  languages: z.array(z.enum(['en', 'sw'])).min(1).default(['en', 'sw']),
+  gender: z.enum(['female', 'male', 'unspecified']).default('unspecified'),
+  yearsExperience: z.coerce.number().int().min(0).max(70).default(0),
+  bio: z
+    .union([
+      z.string().trim().max(500),
+      z.object({ en: z.string().trim().max(500).default(''), sw: z.string().trim().max(500).default('') }),
+    ])
+    .optional()
+    .default(''),
+  slotMinutes: z.coerce.number().int().min(15).max(120).default(60),
+  weeklyHours: z
+    .array(z.object({ dayOfWeek: z.coerce.number().int().min(0).max(6), start: hhmm, end: hhmm }))
+    .min(1, 'Please set your working days and consultation hours')
+    .refine((a) => a.every((w) => w.start < w.end), 'Each opening time must be before its closing time'),
+});
+
+publicRouter.post(
+  '/specialist-applications',
+  applicationLimiter,
+  (req, res, next) => {
+    if (req.is('multipart/form-data')) {
+      return appPhotoUpload.single('photo')(req, res, next);
+    }
+    return next();
+  },
+  async (req, res) => {
+    const lang = reqLang(req);
+    let rawBody: unknown = req.body;
+    if (req.body && typeof req.body.payload === 'string') {
+      try {
+        rawBody = JSON.parse(req.body.payload);
+      } catch {
+        throw badRequest('Invalid application payload.');
+      }
+    }
+
+    const parsed = specialistAppPublicSchema.safeParse(rawBody);
+    if (!parsed.success) throw zodToError(parsed.error);
+    const b = parsed.data;
+
+    const contactPhone = normalizePhone(b.contactPhone);
+    if (!contactPhone) {
+      throw badRequest('Please enter a valid Tanzanian phone number, e.g. 0712 345 678.');
+    }
+
+    const clinicPhoneNormalized = b.clinicPhone ? (normalizePhone(b.clinicPhone) ?? b.clinicPhone) : '';
+    const uniqueServices = [...new Set(b.serviceIds)];
+
+    const [regionExists, activeServiceCount, pendingExists, registeredExists] = await Promise.all([
+      Region.exists({ _id: b.regionId }),
+      Service.countDocuments({ _id: { $in: uniqueServices }, isActive: true }),
+      SpecialistApplication.exists({ contactPhone, status: 'pending' }),
+      Audiologist.exists({ contactPhone, isActive: true, verifiedAt: { $ne: null } }),
+    ]);
+
+    if (!regionExists) throw badRequest('Please select a valid region.');
+    if (activeServiceCount !== uniqueServices.length) throw badRequest('Please choose valid services.');
+    if (pendingExists) {
+      throw conflict(
+        'APPLICATION_EXISTS',
+        'An application with this phone number is already under review. Our team will contact you shortly.',
+      );
+    }
+    if (registeredExists) {
+      throw conflict(
+        'ALREADY_REGISTERED',
+        'A specialist with this phone number is already registered on HearCare.',
+      );
+    }
+
+    let photoUrl: string | null = null;
+    if (req.file) {
+      const saved = await saveImage(req.file.buffer, req.file.originalname);
+      photoUrl = toRelativeMedia(saved.url);
+    }
+
+    const bio =
+      typeof b.bio === 'string'
+        ? { en: b.bio, sw: lang === 'sw' ? b.bio : '' }
+        : { en: b.bio.en || b.bio.sw || '', sw: b.bio.sw || '' };
+
+    const app = await SpecialistApplication.create({
+      status: 'pending',
+      name: b.name,
+      title: b.title || 'Audiologist',
+      contactPhone,
+      photoUrl,
+      gender: b.gender,
+      yearsExperience: b.yearsExperience,
+      languages: [...new Set(b.languages)],
+      bio,
+      facilityName: b.facilityName,
+      region: b.regionId,
+      district: b.district,
+      addressLine: b.addressLine,
+      clinicPhone: clinicPhoneNormalized,
+      services: uniqueServices,
+      slotMinutes: b.slotMinutes,
+      weeklyHours: b.weeklyHours,
+      submittedLanguage: lang,
+    });
+
+    const smsMsg =
+      lang === 'sw'
+        ? `HearCare: Asante ${app.name}, tumepokea maombi yako ya usajili kwa ${app.facilityName}. Timu yetu itakupigia simu hivi karibuni kuthibitisha taarifa zako.`
+        : `HearCare: Thank you ${app.name}, we received your specialist application for ${app.facilityName}. Our admin team will call you soon to verify your details.`;
+    safeSms(app.contactPhone, smsMsg);
+
+    res.status(201).json(
+      ok({
+        id: app.id,
+        status: app.status,
+        name: app.name,
+        title: app.title,
+        facilityName: app.facilityName,
+        contactPhone: app.contactPhone,
+        createdAt: (app as any).createdAt.toISOString(),
+      }),
+    );
+  },
+);
 
 /* ------------------------------ media ------------------------------ */
 mediaRouter.get('/:id', async (req, res) => {

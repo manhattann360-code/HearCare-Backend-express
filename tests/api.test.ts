@@ -3,7 +3,7 @@ import request from 'supertest';
 import { connectDb, disconnectDb } from '../src/db';
 import { createApp } from '../src/app';
 import { seedDemo } from '../src/seeds/data';
-import { Appointment, Audiologist, Notification, Region, Service, Topic, User } from '../src/models';
+import { Appointment, Audiologist, Clinic, Notification, Region, Service, SpecialistApplication, Topic, User } from '../src/models';
 import { addDays, eatDateString, MS } from '../src/utils/time';
 import { runRemindersOnce } from '../src/jobs/reminders';
 
@@ -297,5 +297,306 @@ describe('HearCare Backend API', () => {
       .set('Authorization', `Bearer ${token}`);
     expect(pub.status).toBe(200);
     expect(pub.body.data.status).toBe('published');
+  });
+
+  it('handles specialist registration, admin edit, clinic auto-creation, approval, booking, reject and delete', async () => {
+    const arusha = await Region.findOne({ slug: 'arusha' });
+    const services = await Service.find({ isActive: true }).limit(2);
+    expect(arusha).toBeTruthy();
+    expect(services.length).toBe(2);
+
+    // 1. Validation failures
+    const badPhone = await request(app).post('/api/v1/specialist-applications').send({
+      name: 'Dr. Bad Phone',
+      title: 'ENT Doctor',
+      contactPhone: '123',
+      facilityName: 'Arusha ENT Care',
+      regionId: arusha!.id,
+      serviceIds: [services[0].id],
+      weeklyHours: [{ dayOfWeek: 1, start: '09:00', end: '16:00' }],
+    });
+    expect(badPhone.status).toBe(400);
+
+    const badHours = await request(app).post('/api/v1/specialist-applications').send({
+      name: 'Dr. Bad Hours',
+      title: 'Audiologist',
+      contactPhone: '0755111222',
+      facilityName: 'Arusha ENT Care',
+      regionId: arusha!.id,
+      serviceIds: [services[0].id],
+      weeklyHours: [{ dayOfWeek: 1, start: '16:00', end: '09:00' }],
+    });
+    expect(badHours.status).toBe(400);
+
+    // 2. Submit multipart application with photo
+    const payload = {
+      name: 'Dr. Neema Moshi',
+      title: 'ENT Doctor',
+      contactPhone: '0755 111 222',
+      facilityName: 'Mount Meru Hearing & ENT',
+      regionId: arusha!.id,
+      district: 'Arusha Urban',
+      addressLine: 'Sokoine Rd 14',
+      clinicPhone: '0755 111 223',
+      serviceIds: services.map((s) => s.id),
+      languages: ['en', 'sw'],
+      gender: 'female',
+      yearsExperience: 7,
+      bio: 'ENT specialist focused on pediatric and adult hearing care.',
+      slotMinutes: 60,
+      weeklyHours: [
+        { dayOfWeek: 1, start: '09:00', end: '16:00' },
+        { dayOfWeek: 3, start: '09:00', end: '16:00' },
+      ],
+    };
+
+    const submit1 = await request(app)
+      .post('/api/v1/specialist-applications')
+      .field('payload', JSON.stringify(payload))
+      .attach('photo', TINY_PNG, 'avatar.png');
+    expect(submit1.status).toBe(201);
+    expect(submit1.body.data.status).toBe('pending');
+    expect(submit1.body.data.contactPhone).toBe('+255755111222');
+    const appId1 = submit1.body.data.id as string;
+
+    // 3. Duplicate pending phone blocked
+    const dup = await request(app).post('/api/v1/specialist-applications').send(payload);
+    expect(dup.status).toBe(409);
+    expect(dup.body.error.code).toBe('APPLICATION_EXISTS');
+
+    // 4. Submit second & third applications via JSON
+    const submit2 = await request(app)
+      .post('/api/v1/specialist-applications')
+      .send({
+        ...payload,
+        name: 'Dr. Yusuf Kileo',
+        title: 'Audiologist',
+        contactPhone: '0766222333',
+        facilityName: 'Meru Clinic Branch',
+      });
+    expect(submit2.status).toBe(201);
+    const appId2 = submit2.body.data.id as string;
+
+    const submit3 = await request(app)
+      .post('/api/v1/specialist-applications')
+      .send({
+        ...payload,
+        name: 'Dr. Test Reject',
+        contactPhone: '0766444555',
+      });
+    expect(submit3.status).toBe(201);
+    const appId3 = submit3.body.data.id as string;
+
+    // 5. Admin login & check stats + list
+    const login = await request(app)
+      .post('/api/v1/admin/auth/login')
+      .send({ email: 'admin@hearcare.local', password: 'ChangeMe123!' });
+    const token = login.body.token as string;
+
+    const stats = await request(app).get('/api/v1/admin/stats').set('Authorization', `Bearer ${token}`);
+    expect(stats.status).toBe(200);
+    expect(stats.body.data.pendingApplications).toBeGreaterThanOrEqual(3);
+
+    const listRes = await request(app)
+      .get('/api/v1/admin/applications?status=pending')
+      .set('Authorization', `Bearer ${token}`);
+    expect(listRes.status).toBe(200);
+    expect(listRes.body.data.some((a: any) => a.id === appId1)).toBe(true);
+
+    // 6. Admin fetch detail & check uploaded photo streams as webp
+    const detail1 = await request(app)
+      .get(`/api/v1/admin/applications/${appId1}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(detail1.status).toBe(200);
+    expect(detail1.body.data.photoUrl).toContain('/media/');
+    const mediaPath = new URL(detail1.body.data.photoUrl).pathname;
+    const mediaRes = await request(app).get(mediaPath);
+    expect(mediaRes.status).toBe(200);
+    expect(mediaRes.headers['content-type']).toBe('image/webp');
+
+    // 7. Admin edits application (adds registrationNumber, updates Monday + Tuesday hours)
+    const editRes = await request(app)
+      .put(`/api/v1/admin/applications/${appId1}`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        name: 'Dr. Neema Moshi',
+        title: 'ENT Doctor',
+        contactPhone: '+255755111222',
+        photoUrl: detail1.body.data.photoUrl,
+        gender: 'female',
+        yearsExperience: 8,
+        languages: ['en', 'sw'],
+        bio: { en: 'ENT specialist focused on pediatric and adult hearing care.', sw: '' },
+        facilityName: 'Mount Meru Hearing & ENT',
+        regionId: arusha!.id,
+        district: 'Arusha Urban',
+        addressLine: 'Sokoine Rd 14',
+        clinicPhone: '+255755111223',
+        matchedClinicId: null,
+        serviceIds: services.map((s) => s.id),
+        slotMinutes: 60,
+        weeklyHours: [
+          { dayOfWeek: 1, start: '09:00', end: '16:00' },
+          { dayOfWeek: 2, start: '09:00', end: '16:00' },
+          { dayOfWeek: 3, start: '09:00', end: '16:00' },
+        ],
+        registrationNumber: 'TZ-ENT-9901',
+        adminNotes: 'Verified via phone call.',
+      });
+    expect(editRes.status).toBe(200);
+    expect(editRes.body.data.registrationNumber).toBe('TZ-ENT-9901');
+    expect(editRes.body.data.yearsExperience).toBe(8);
+
+    // 8. Admin approves #1 (auto-creating Clinic)
+    const approve1 = await request(app)
+      .post(`/api/v1/admin/applications/${appId1}/approve`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ clinicMode: 'create', sendSms: true });
+    expect(approve1.status).toBe(200);
+    const newAudId = approve1.body.data.audiologistId as string;
+    const newClinicId = approve1.body.data.clinicId as string;
+    expect(newAudId).toBeTruthy();
+    expect(newClinicId).toBeTruthy();
+
+    // Double-approve rejected
+    const doubleApprove = await request(app)
+      .post(`/api/v1/admin/applications/${appId1}/approve`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({});
+    expect(doubleApprove.status).toBe(409);
+
+    // 9. Newly approved specialist appears in public app directory & can be booked by a patient
+    const pubList = await request(app).get(`/api/v1/audiologists?region=${arusha!.id}`);
+    expect(pubList.status).toBe(200);
+    expect(pubList.body.data.some((a: any) => a.id === newAudId)).toBe(true);
+
+    // Find next Monday within 10 days
+    let monday = addDays(eatDateString(new Date()), 2);
+    for (let i = 0; i < 8; i++) {
+      const candidate = addDays(eatDateString(new Date()), 1 + i);
+      if (new Date(candidate + 'T00:00:00Z').getUTCDay() === 1) {
+        monday = candidate;
+        break;
+      }
+    }
+    const slotsRes = await request(app).get(`/api/v1/audiologists/${newAudId}/slots?date=${monday}`);
+    expect(slotsRes.status).toBe(200);
+    expect(slotsRes.body.data.length).toBeGreaterThan(0);
+
+    const patient = await loginPatient('0713777888');
+    const bookRes = await request(app)
+      .post('/api/v1/appointments')
+      .set('Authorization', `Bearer ${patient.accessToken}`)
+      .send({
+        audiologistId: newAudId,
+        serviceId: services[0].id,
+        startAt: slotsRes.body.data[0].startAt,
+      });
+    expect(bookRes.status).toBe(201);
+    expect(bookRes.body.data.audiologist.id).toBe(newAudId);
+
+    // 10. Admin approves #2 linking existing Clinic
+    const approve2 = await request(app)
+      .post(`/api/v1/admin/applications/${appId2}/approve`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ clinicMode: 'existing', clinicId: newClinicId, sendSms: false });
+    expect(approve2.status).toBe(200);
+    expect(approve2.body.data.clinicId).toBe(newClinicId);
+
+    // 11. Admin rejects #3 and deletes #3
+    const reject3 = await request(app)
+      .post(`/api/v1/admin/applications/${appId3}/reject`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ reason: 'Could not reach by phone', sendSms: true });
+    expect(reject3.status).toBe(200);
+    expect(reject3.body.data.status).toBe('rejected');
+    expect(reject3.body.data.rejectionReason).toBe('Could not reach by phone');
+
+    const del3 = await request(app)
+      .delete(`/api/v1/admin/applications/${appId3}`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(del3.status).toBe(200);
+    expect(await SpecialistApplication.exists({ _id: appId3 })).toBeNull();
+    void Clinic;
+  });
+
+  it('evaluates 8-frequency pure-tone audiometry (pass, moderate refer, unilateral, red flags) and populates Hearing Passport', async () => {
+    const auth = await loginPatient('0714888999');
+
+    const normalThresholds = {
+      '125': 10,
+      '250': 10,
+      '500': 15,
+      '1000': 15,
+      '2000': 15,
+      '4000': 15,
+      '6000': 15,
+      '8000': 15,
+    };
+
+    // 1. Normal PASS saved to authenticated patient's Hearing Passport
+    const passRes = await request(app)
+      .post('/api/v1/screening/audiometry')
+      .set('Authorization', `Bearer ${auth.accessToken}`)
+      .send({
+        leftThresholds: normalThresholds,
+        rightThresholds: normalThresholds,
+        ambientNoiseDb: 34,
+        ambientNoiseZone: 'quiet',
+        headphoneProfile: 'in_ear_wired',
+        falsePositives: 0,
+        profile: { name: 'Neema Test', age: 27, relation: 'self' },
+      });
+    expect(passRes.status).toBe(200);
+    expect(passRes.body.data.testType).toBe('audiometry');
+    expect(passRes.body.data.result).toBe('pass');
+    expect(passRes.body.data.audiometry.whoGrade).toBe('normal');
+    expect(passRes.body.data.audiometry.betterEarPta4).toBe(15);
+
+    // 2. Unilateral asymmetry REFER (guest)
+    const asymRes = await request(app)
+      .post('/api/v1/screening/audiometry')
+      .send({
+        leftThresholds: normalThresholds,
+        rightThresholds: { ...normalThresholds, '500': 40, '1000': 45, '2000': 45, '4000': 50 },
+        ambientNoiseDb: 38,
+        ambientNoiseZone: 'quiet',
+        headphoneProfile: 'bluetooth_earbuds',
+        falsePositives: 1,
+        profile: { name: 'Guest Check', age: 41, relation: 'self' },
+        guestId: 'guest-test-1',
+      });
+    expect(asymRes.status).toBe(200);
+    expect(asymRes.body.data.result).toBe('refer');
+    expect(asymRes.body.data.audiometry.whoGrade).toBe('unilateral');
+    expect(asymRes.body.data.audiometry.asymmetryDetected).toBe(true);
+
+    // 3. Urgent Red Flag REFER
+    const redFlagRes = await request(app)
+      .post('/api/v1/screening/audiometry?lang=sw')
+      .set('Authorization', `Bearer ${auth.accessToken}`)
+      .send({
+        leftThresholds: normalThresholds,
+        rightThresholds: normalThresholds,
+        redFlags: ['sudden_loss'],
+        ambientNoiseDb: 34,
+        ambientNoiseZone: 'quiet',
+        headphoneProfile: 'in_ear_wired',
+        falsePositives: 0,
+        profile: { name: 'Neema Test', age: 27, relation: 'self' },
+      });
+    expect(redFlagRes.status).toBe(200);
+    expect(redFlagRes.body.data.result).toBe('refer');
+    expect(redFlagRes.body.data.hasRedFlags).toBe(true);
+
+    // 4. Hearing Passport returns audiometry + profile metadata
+    const passportRes = await request(app)
+      .get('/api/v1/me/passport')
+      .set('Authorization', `Bearer ${auth.accessToken}`);
+    expect(passportRes.status).toBe(200);
+    expect(passportRes.body.data.totalScreenings).toBe(2);
+    expect(passportRes.body.data.latestScreening.testType).toBe('audiometry');
+    expect(passportRes.body.data.latestScreening.profile.name).toBe('Neema Test');
+    expect(passportRes.body.data.screeningHistory[1].audiometry.whoGrade).toBe('normal');
   });
 });

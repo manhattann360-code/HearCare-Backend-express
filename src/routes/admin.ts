@@ -4,16 +4,17 @@ import bcrypt from 'bcryptjs';
 import { isValidObjectId, Model } from 'mongoose';
 import { z } from 'zod';
 import {
-  AdminUser, Appointment, Article, Audiologist, Clinic, Region, Service, Topic, User,
+  AdminUser, Appointment, Article, Audiologist, Clinic, Region, Service, SpecialistApplication, Topic, User,
 } from '../models';
 import { requireAdmin, signAdmin, validate } from '../middleware';
 import { AppError, badRequest, conflict, notFound } from '../utils/errors';
-import { escapeRegex, slugify } from '../utils/text';
+import { escapeRegex, normalizePhone, slugify } from '../utils/text';
 import * as auth from '../services/auth';
 import { absUrl, htmlToBlocks, readMinutes, sanitizeArticleHtml, toAbsoluteMediaHtml, toRelativeMedia } from '../services/content';
 import { saveImage } from '../services/media';
 import { importDocument } from '../services/importer';
 import { cancelAppointment } from '../services/booking';
+import { safeSms } from '../services/sms';
 
 export const adminRouter = Router();
 
@@ -88,7 +89,7 @@ adminRouter.delete('/admins/:id', async (req, res) => {
 
 adminRouter.get('/stats', async (_req, res) => {
   const now = new Date();
-  const [audiologists, verifiedAudiologists, clinics, articlesPublished, articlesDraft, upcomingAppointments, patients] =
+  const [audiologists, verifiedAudiologists, clinics, articlesPublished, articlesDraft, upcomingAppointments, patients, pendingApplications] =
     await Promise.all([
       Audiologist.countDocuments(),
       Audiologist.countDocuments({ verifiedAt: { $ne: null }, isActive: true }),
@@ -97,8 +98,9 @@ adminRouter.get('/stats', async (_req, res) => {
       Article.countDocuments({ status: 'draft' }),
       Appointment.countDocuments({ status: 'confirmed', startAt: { $gte: now } }),
       User.countDocuments({ deletedAt: null }),
+      SpecialistApplication.countDocuments({ status: 'pending' }),
     ]);
-  res.json(ok({ audiologists, verifiedAudiologists, clinics, articlesPublished, articlesDraft, upcomingAppointments, patients }));
+  res.json(ok({ audiologists, verifiedAudiologists, clinics, articlesPublished, articlesDraft, upcomingAppointments, patients, pendingApplications }));
 });
 
 /* ------------------------------ generic crud helper ------------------------------ */
@@ -522,4 +524,318 @@ adminRouter.get('/patients', async (req, res) => {
       { page, limit, total },
     ),
   );
+});
+
+/* ------------------------------ specialist applications ------------------------------ */
+const DAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+function formatWeeklyToOpeningHours(weeklyHours: { dayOfWeek: number; start: string; end: string }[]) {
+  if (!weeklyHours.length) return [];
+  const sorted = [...weeklyHours].sort((a, b) => (a.dayOfWeek || 7) - (b.dayOfWeek || 7));
+  const groups = new Map<string, number[]>();
+  for (const w of sorted) {
+    const key = `${w.start} – ${w.end}`;
+    const arr = groups.get(key) ?? [];
+    if (!arr.includes(w.dayOfWeek)) arr.push(w.dayOfWeek);
+    groups.set(key, arr);
+  }
+  return [...groups.entries()].map(([hours, dows]) => ({
+    label: dows.map((d) => DAYS_SHORT[d]).join(', '),
+    hours,
+  }));
+}
+
+const appPopulate = [
+  { path: 'region', select: 'name' },
+  { path: 'services', select: 'name' },
+  { path: 'matchedClinic', select: 'name' },
+  { path: 'reviewedBy', select: 'name' },
+];
+
+const appToApi = (d: any) => ({
+  id: id(d),
+  status: d.status,
+  name: d.name,
+  title: d.title || 'Audiologist',
+  contactPhone: d.contactPhone,
+  photoUrl: absUrl(d.photoUrl),
+  gender: d.gender ?? 'unspecified',
+  yearsExperience: d.yearsExperience ?? 0,
+  languages: d.languages ?? ['en', 'sw'],
+  bio: { en: d.bio?.en ?? '', sw: d.bio?.sw ?? '' },
+  facilityName: d.facilityName,
+  regionId: id(d.region),
+  regionName: d.region?.name ?? '',
+  district: d.district ?? '',
+  addressLine: d.addressLine ?? '',
+  clinicPhone: d.clinicPhone ?? '',
+  matchedClinicId: d.matchedClinic ? id(d.matchedClinic) : null,
+  matchedClinicName: d.matchedClinic?.name ?? null,
+  serviceIds: (d.services ?? []).map(id),
+  serviceNames: (d.services ?? []).map((s: any) => s.name?.en || s.name?.sw).filter(Boolean),
+  slotMinutes: d.slotMinutes ?? 60,
+  weeklyHours: (d.weeklyHours ?? []).map((w: any) => ({ dayOfWeek: w.dayOfWeek, start: w.start, end: w.end })),
+  registrationNumber: d.registrationNumber ?? '',
+  adminNotes: d.adminNotes ?? '',
+  rejectionReason: d.rejectionReason ?? '',
+  reviewedAt: d.reviewedAt ? d.reviewedAt.toISOString() : null,
+  reviewedByName: d.reviewedBy?.name ?? null,
+  approvedAudiologistId: d.approvedAudiologist ? id(d.approvedAudiologist) : null,
+  submittedLanguage: d.submittedLanguage ?? 'en',
+  createdAt: d.createdAt?.toISOString?.() ?? new Date().toISOString(),
+  updatedAt: d.updatedAt?.toISOString?.() ?? new Date().toISOString(),
+});
+
+const appEditSchema = z.object({
+  name: z.string().trim().min(2, 'Please enter the name').max(100),
+  title: z.string().trim().min(1).max(60).default('Audiologist'),
+  contactPhone: z.string().trim().min(9, 'Please enter a valid contact phone'),
+  photoUrl: z.string().nullable().optional(),
+  gender: z.enum(['female', 'male', 'unspecified']).default('unspecified'),
+  yearsExperience: z.coerce.number().int().min(0).max(70).default(0),
+  languages: z.array(z.enum(['en', 'sw'])).min(1).default(['en', 'sw']),
+  bio: lt,
+  facilityName: z.string().trim().min(2, 'Please enter the hospital or facility name').max(120),
+  regionId: oid,
+  district: z.string().trim().max(80).default(''),
+  addressLine: z.string().trim().max(160).default(''),
+  clinicPhone: z.string().trim().max(25).default(''),
+  matchedClinicId: oid.nullable().optional(),
+  serviceIds: z.array(oid).default([]),
+  slotMinutes: z.coerce.number().int().min(15).max(120).default(60),
+  weeklyHours: z
+    .array(z.object({ dayOfWeek: z.coerce.number().int().min(0).max(6), start: hhmm, end: hhmm }))
+    .default([])
+    .refine((a) => a.every((w) => w.start < w.end), 'Each opening time must be before its closing time'),
+  registrationNumber: z.string().trim().max(60).default(''),
+  adminNotes: z.string().trim().max(1000).default(''),
+});
+
+adminRouter.get('/applications', async (req, res) => {
+  const q = req.query as Record<string, string>;
+  const filter: Record<string, any> = {};
+  if (q.status === 'pending' || q.status === 'approved' || q.status === 'rejected') {
+    filter.status = q.status;
+  }
+  if (q.regionId && isValidObjectId(q.regionId)) filter.region = q.regionId;
+  if (q.q?.trim()) {
+    const rx = new RegExp(escapeRegex(q.q.trim()), 'i');
+    filter.$or = [{ name: rx }, { facilityName: rx }, { contactPhone: rx }];
+  }
+  const { page, limit, skip } = paging(q);
+  const [items, total, pendingCount] = await Promise.all([
+    SpecialistApplication.find(filter)
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .populate(appPopulate),
+    SpecialistApplication.countDocuments(filter),
+    SpecialistApplication.countDocuments({ status: 'pending' }),
+  ]);
+  res.json(ok(items.map(appToApi), { page, limit, total, pendingCount }));
+});
+
+adminRouter.get('/applications/:id', async (req, res) => {
+  if (!isValidObjectId(req.params.id)) throw notFound();
+  const doc = await SpecialistApplication.findById(req.params.id).populate(appPopulate);
+  if (!doc) throw notFound('Application not found.');
+  const suggestedClinics = await Clinic.find({ region: doc.region?._id ?? doc.region })
+    .sort({ name: 1 })
+    .limit(20)
+    .lean();
+  res.json(
+    ok({
+      ...appToApi(doc),
+      suggestedClinics: suggestedClinics.map((c) => ({
+        id: id(c),
+        name: c.name,
+        district: c.district ?? '',
+        addressLine: c.addressLine ?? '',
+        phone: c.phone ?? '',
+      })),
+    }),
+  );
+});
+
+adminRouter.put('/applications/:id', validate(appEditSchema), async (req, res) => {
+  if (!isValidObjectId(req.params.id)) throw notFound();
+  const doc = await SpecialistApplication.findById(req.params.id);
+  if (!doc) throw notFound('Application not found.');
+  const b = req.body;
+  const normalizedPhone = normalizePhone(b.contactPhone);
+  if (!normalizedPhone) throw badRequest('Please enter a valid Tanzanian phone number.');
+  if (!(await Region.exists({ _id: b.regionId }))) throw badRequest('Please choose a valid region.');
+  if (b.matchedClinicId && !(await Clinic.exists({ _id: b.matchedClinicId }))) {
+    throw badRequest('Selected clinic does not exist.');
+  }
+
+  doc.set({
+    name: b.name,
+    title: b.title || 'Audiologist',
+    contactPhone: normalizedPhone,
+    photoUrl: b.photoUrl ? toRelativeMedia(b.photoUrl) : null,
+    gender: b.gender,
+    yearsExperience: b.yearsExperience,
+    languages: b.languages,
+    bio: b.bio,
+    facilityName: b.facilityName,
+    region: b.regionId,
+    district: b.district,
+    addressLine: b.addressLine,
+    clinicPhone: b.clinicPhone ? (normalizePhone(b.clinicPhone) ?? b.clinicPhone) : '',
+    matchedClinic: b.matchedClinicId || null,
+    services: b.serviceIds,
+    slotMinutes: b.slotMinutes,
+    weeklyHours: b.weeklyHours,
+    registrationNumber: b.registrationNumber,
+    adminNotes: b.adminNotes,
+  });
+  await doc.save();
+  await doc.populate(appPopulate);
+  res.json(ok(appToApi(doc)));
+});
+
+const approveSchema = z.object({
+  clinicMode: z.enum(['existing', 'create']).optional(),
+  clinicId: oid.nullable().optional(),
+  registrationNumber: z.string().trim().max(60).optional(),
+  adminNotes: z.string().trim().max(1000).optional(),
+  sendSms: z.boolean().default(true),
+});
+
+adminRouter.post('/applications/:id/approve', validate(approveSchema), async (req, res) => {
+  if (!isValidObjectId(req.params.id)) throw notFound();
+  const app = await SpecialistApplication.findById(req.params.id);
+  if (!app) throw notFound('Application not found.');
+  if (app.status === 'approved') {
+    throw conflict('VALIDATION_ERROR', 'This application has already been approved.');
+  }
+  if (!app.services.length) {
+    throw badRequest('Please assign at least one service before approving.');
+  }
+  if (!app.weeklyHours.length) {
+    throw badRequest('Please set working days and consultation hours before approving.');
+  }
+
+  const b = req.body;
+  let clinic: any = null;
+  const targetClinicId =
+    b.clinicMode === 'existing'
+      ? b.clinicId || (app.matchedClinic ? String(app.matchedClinic) : null)
+      : b.clinicMode === 'create'
+        ? null
+        : b.clinicId || (app.matchedClinic ? String(app.matchedClinic) : null);
+
+  if (targetClinicId) {
+    clinic = await Clinic.findById(targetClinicId);
+    if (!clinic) throw badRequest('Selected clinic could not be found.');
+  } else {
+    clinic = await Clinic.create({
+      name: app.facilityName,
+      region: app.region,
+      district: app.district,
+      addressLine: app.addressLine,
+      phone: app.clinicPhone || app.contactPhone,
+      whatsapp: app.clinicPhone || app.contactPhone,
+      acceptsInsurance: ['Cash'],
+      openingHours: formatWeeklyToOpeningHours(app.weeklyHours as any),
+    });
+  }
+
+  const regNumber = b.registrationNumber !== undefined ? b.registrationNumber : app.registrationNumber;
+  const notes = b.adminNotes !== undefined ? b.adminNotes : app.adminNotes;
+
+  const aud = await Audiologist.create({
+    name: app.name,
+    title: app.title || 'Audiologist',
+    photoUrl: app.photoUrl || null,
+    bio: { en: app.bio?.en ?? '', sw: app.bio?.sw ?? '' },
+    clinic: clinic._id,
+    region: clinic.region,
+    clinicName: clinic.name,
+    insurance: clinic.acceptsInsurance ?? [],
+    services: app.services,
+    languages: app.languages?.length ? app.languages : ['en', 'sw'],
+    gender: app.gender ?? 'unspecified',
+    yearsExperience: app.yearsExperience ?? 0,
+    registrationNumber: regNumber ?? '',
+    verifiedAt: new Date(),
+    contactPhone: app.contactPhone,
+    slotMinutes: app.slotMinutes || 60,
+    leadTimeHours: 2,
+    maxDaysAhead: 30,
+    weeklyHours: app.weeklyHours,
+    timeOff: [],
+    isActive: true,
+  });
+
+  app.set({
+    status: 'approved',
+    matchedClinic: clinic._id,
+    approvedAudiologist: aud._id,
+    registrationNumber: regNumber ?? '',
+    adminNotes: notes ?? '',
+    rejectionReason: '',
+    reviewedAt: new Date(),
+    reviewedBy: req.adminId,
+  });
+  await app.save();
+  await app.populate(appPopulate);
+
+  if (b.sendSms !== false) {
+    const smsText =
+      app.submittedLanguage === 'sw'
+        ? `HearCare: Hongera ${app.name}! Wasifu wako katika ${clinic.name} umeidhinishwa na sasa unaonekana kwenye HearCare. Wagonjwa wanaweza kuanza kuweka miadi nawe.`
+        : `HearCare: Congratulations ${app.name}! Your specialist profile at ${clinic.name} is approved and now live on HearCare. Patients can now book consultations with you.`;
+    safeSms(app.contactPhone, smsText);
+  }
+
+  res.json(
+    ok({
+      application: appToApi(app),
+      audiologistId: aud.id,
+      clinicId: clinic.id,
+    }),
+  );
+});
+
+const rejectSchema = z.object({
+  reason: z.string().trim().max(400).default(''),
+  sendSms: z.boolean().default(false),
+});
+
+adminRouter.post('/applications/:id/reject', validate(rejectSchema), async (req, res) => {
+  if (!isValidObjectId(req.params.id)) throw notFound();
+  const app = await SpecialistApplication.findById(req.params.id);
+  if (!app) throw notFound('Application not found.');
+  if (app.status === 'approved') {
+    throw conflict('VALIDATION_ERROR', 'Approved applications cannot be rejected.');
+  }
+
+  app.set({
+    status: 'rejected',
+    rejectionReason: req.body.reason ?? '',
+    reviewedAt: new Date(),
+    reviewedBy: req.adminId,
+  });
+  await app.save();
+  await app.populate(appPopulate);
+
+  if (req.body.sendSms) {
+    const reasonText = req.body.reason ? ` Reason: ${req.body.reason}` : '';
+    const smsText =
+      app.submittedLanguage === 'sw'
+        ? `HearCare: Habari ${app.name}, maombi yako ya usajili hayakuidhinishwa kwa sasa.${req.body.reason ? ' Sababu: ' + req.body.reason : ''} Wasiliana nasi kwa msaada.`
+        : `HearCare: Hello ${app.name}, your specialist application was not approved at this time.${reasonText} Please contact our team if you have questions.`;
+    safeSms(app.contactPhone, smsText);
+  }
+
+  res.json(ok(appToApi(app)));
+});
+
+adminRouter.delete('/applications/:id', async (req, res) => {
+  if (!isValidObjectId(req.params.id)) throw notFound();
+  const resDel = await SpecialistApplication.deleteOne({ _id: req.params.id });
+  if (!resDel.deletedCount) throw notFound('Application not found.');
+  res.json({ ok: true });
 });
