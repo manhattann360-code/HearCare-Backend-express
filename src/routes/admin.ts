@@ -14,6 +14,7 @@ import { absUrl, htmlToBlocks, readMinutes, sanitizeArticleHtml, toAbsoluteMedia
 import { saveImage } from '../services/media';
 import { importDocument } from '../services/importer';
 import { cancelAppointment } from '../services/booking';
+import { notifyUser } from '../services/notify';
 import { safeSms } from '../services/sms';
 
 export const adminRouter = Router();
@@ -790,6 +791,20 @@ adminRouter.post('/applications/:id/approve', validate(approveSchema), async (re
     safeSms(app.contactPhone, smsText);
   }
 
+  const linkedUser = await User.findOne({ phone: app.contactPhone }, { _id: 1 }).lean();
+  if (linkedUser) {
+    void notifyUser(String(linkedUser._id), {
+      type: 'application',
+      title: app.submittedLanguage === 'sw' ? 'Maombi yako yameidhinishwa' : 'Specialist application approved',
+      body:
+        app.submittedLanguage === 'sw'
+          ? `Hongera ${app.name}! Wasifu wako katika ${clinic.name} umeidhinishwa. Fungua Dashibodi ya Mtaalamu.`
+          : `Congratulations ${app.name}! Your profile at ${clinic.name} is live. Open your Specialist Dashboard.`,
+      data: { applicationId: app.id, status: 'approved' },
+      push: true,
+    }).catch(() => {});
+  }
+
   res.json(
     ok({
       application: appToApi(app),
@@ -828,6 +843,23 @@ adminRouter.post('/applications/:id/reject', validate(rejectSchema), async (req,
         ? `HearCare: Habari ${app.name}, maombi yako ya usajili hayakuidhinishwa kwa sasa.${req.body.reason ? ' Sababu: ' + req.body.reason : ''} Wasiliana nasi kwa msaada.`
         : `HearCare: Hello ${app.name}, your specialist application was not approved at this time.${reasonText} Please contact our team if you have questions.`;
     safeSms(app.contactPhone, smsText);
+  }
+
+  const linkedUser = await User.findOne({ phone: app.contactPhone }, { _id: 1 }).lean();
+  if (linkedUser) {
+    void notifyUser(String(linkedUser._id), {
+      type: 'application',
+      title: app.submittedLanguage === 'sw' ? 'Taarifa ya maombi ya mtaalamu' : 'Specialist application update',
+      body: req.body.reason
+        ? app.submittedLanguage === 'sw'
+          ? `Maombi yako hayakuidhinishwa kwa sasa: ${req.body.reason}`
+          : `Your application was not approved: ${req.body.reason}`
+        : app.submittedLanguage === 'sw'
+          ? 'Maombi yako ya mtaalamu hayakuidhinishwa kwa sasa.'
+          : 'Your specialist application was not approved at this time.',
+      data: { applicationId: app.id, status: 'rejected' },
+      push: true,
+    }).catch(() => {});
   }
 
   res.json(ok(appToApi(app)));

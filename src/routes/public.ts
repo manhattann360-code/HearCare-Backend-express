@@ -498,19 +498,28 @@ publicRouter.post(
     const clinicPhoneNormalized = b.clinicPhone ? (normalizePhone(b.clinicPhone) ?? b.clinicPhone) : '';
     const uniqueServices = [...new Set(b.serviceIds)];
 
-    const [regionExists, activeServiceCount, pendingExists, registeredExists] = await Promise.all([
+    const [regionExists, activeServiceCount, pendingApp, registeredExists] = await Promise.all([
       Region.exists({ _id: b.regionId }),
       Service.countDocuments({ _id: { $in: uniqueServices }, isActive: true }),
-      SpecialistApplication.exists({ contactPhone, status: 'pending' }),
+      SpecialistApplication.findOne({ contactPhone, status: 'pending' }),
       Audiologist.exists({ contactPhone, isActive: true, verifiedAt: { $ne: null } }),
     ]);
 
     if (!regionExists) throw badRequest('Please select a valid region.');
     if (activeServiceCount !== uniqueServices.length) throw badRequest('Please choose valid services.');
-    if (pendingExists) {
-      throw conflict(
-        'APPLICATION_EXISTS',
-        'An application with this phone number is already under review. Our team will contact you shortly.',
+    if (pendingApp) {
+      // Idempotent: a retry after a slow/timed-out request returns the existing application.
+      return res.status(200).json(
+        ok({
+          id: pendingApp.id,
+          status: pendingApp.status,
+          name: pendingApp.name,
+          title: pendingApp.title,
+          facilityName: pendingApp.facilityName,
+          contactPhone: pendingApp.contactPhone,
+          createdAt: (pendingApp as any).createdAt.toISOString(),
+          alreadySubmitted: true,
+        }),
       );
     }
     if (registeredExists) {

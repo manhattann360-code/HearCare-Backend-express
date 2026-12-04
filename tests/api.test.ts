@@ -359,10 +359,11 @@ describe('HearCare Backend API', () => {
     expect(submit1.body.data.contactPhone).toBe('+255755111222');
     const appId1 = submit1.body.data.id as string;
 
-    // 3. Duplicate pending phone blocked
+    // 3. Duplicate pending phone is idempotent (returns the existing application)
     const dup = await request(app).post('/api/v1/specialist-applications').send(payload);
-    expect(dup.status).toBe(409);
-    expect(dup.body.error.code).toBe('APPLICATION_EXISTS');
+    expect(dup.status).toBe(200);
+    expect(dup.body.data.id).toBe(appId1);
+    expect(dup.body.data.alreadySubmitted).toBe(true);
 
     // 4. Submit second & third applications via JSON
     const submit2 = await request(app)
@@ -534,13 +535,42 @@ describe('HearCare Backend API', () => {
       '8000': 15,
     };
 
-    // 1. Normal PASS saved to authenticated patient's Hearing Passport
+    const makeFlatThresholds = (db: number) => ({
+      '125': db,
+      '250': db,
+      '500': db,
+      '1000': db,
+      '2000': db,
+      '4000': db,
+      '6000': db,
+      '8000': db,
+    });
+
+    // 1. Normal PASS (-10 to 25 dB) saved to authenticated patient's Hearing Passport
+    const normalMinus10 = makeFlatThresholds(-10);
+    const passMinus10Res = await request(app)
+      .post('/api/v1/screening/audiometry')
+      .send({
+        leftThresholds: normalMinus10,
+        rightThresholds: normalMinus10,
+        ambientNoiseDb: 34,
+        ambientNoiseZone: 'quiet',
+        headphoneProfile: 'in_ear_wired',
+        falsePositives: 0,
+        profile: { name: 'Normal Lower Bound', age: 25, relation: 'self' },
+        guestId: 'guest-normal-neg10',
+      });
+    expect(passMinus10Res.status).toBe(200);
+    expect(passMinus10Res.body.data.result).toBe('pass');
+    expect(passMinus10Res.body.data.audiometry.whoGrade).toBe('normal');
+
+    const normal25 = makeFlatThresholds(25);
     const passRes = await request(app)
       .post('/api/v1/screening/audiometry')
       .set('Authorization', `Bearer ${auth.accessToken}`)
       .send({
-        leftThresholds: normalThresholds,
-        rightThresholds: normalThresholds,
+        leftThresholds: normal25,
+        rightThresholds: normal25,
         ambientNoiseDb: 34,
         ambientNoiseZone: 'quiet',
         headphoneProfile: 'in_ear_wired',
@@ -551,14 +581,20 @@ describe('HearCare Backend API', () => {
     expect(passRes.body.data.testType).toBe('audiometry');
     expect(passRes.body.data.result).toBe('pass');
     expect(passRes.body.data.audiometry.whoGrade).toBe('normal');
-    expect(passRes.body.data.audiometry.betterEarPta4).toBe(15);
+    expect(passRes.body.data.audiometry.betterEarPta4).toBe(25);
+    expect(passRes.body.data.audiometry.leftPta4).toBe(25);
+    expect(passRes.body.data.audiometry.rightPta4).toBe(25);
+    expect(passRes.body.data.audiometry.leftResult).toBe('pass');
+    expect(passRes.body.data.audiometry.rightResult).toBe('pass');
+    expect(passRes.body.data.audiometry.leftGrade).toBe('normal');
+    expect(passRes.body.data.audiometry.rightGrade).toBe('normal');
 
-    // 2. Unilateral asymmetry REFER (guest)
+    // 2. Separate per-ear outcomes (Left PASS 15 dB, Right REFER 45 dB) & non-flat 4-freq PTA4
     const asymRes = await request(app)
       .post('/api/v1/screening/audiometry')
       .send({
-        leftThresholds: normalThresholds,
-        rightThresholds: { ...normalThresholds, '500': 40, '1000': 45, '2000': 45, '4000': 50 },
+        leftThresholds: { '125': 70, '250': 70, '500': 10, '1000': 15, '2000': 20, '4000': 15, '6000': 70, '8000': 70 },
+        rightThresholds: { '125': 10, '250': 10, '500': 35, '1000': 45, '2000': 50, '4000': 50, '6000': 10, '8000': 10 },
         ambientNoiseDb: 38,
         ambientNoiseZone: 'quiet',
         headphoneProfile: 'bluetooth_earbuds',
@@ -568,8 +604,45 @@ describe('HearCare Backend API', () => {
       });
     expect(asymRes.status).toBe(200);
     expect(asymRes.body.data.result).toBe('refer');
+    expect(asymRes.body.data.audiometry.leftPta4).toBe(15);
+    expect(asymRes.body.data.audiometry.rightPta4).toBe(45);
+    expect(asymRes.body.data.audiometry.leftResult).toBe('pass');
+    expect(asymRes.body.data.audiometry.rightResult).toBe('refer');
+    expect(asymRes.body.data.audiometry.leftGrade).toBe('normal');
+    expect(asymRes.body.data.audiometry.rightGrade).toBe('moderate');
     expect(asymRes.body.data.audiometry.whoGrade).toBe('unilateral');
     expect(asymRes.body.data.audiometry.asymmetryDetected).toBe(true);
+
+    // 2b. Calibrated loss grades: mild (30), moderate (45), moderately_severe (60), severe (80), profound (90)
+    const gradeCases: Array<{ db: number; expectedGrade: string }> = [
+      { db: 30, expectedGrade: 'mild' },
+      { db: 45, expectedGrade: 'moderate' },
+      { db: 60, expectedGrade: 'moderately_severe' },
+      { db: 80, expectedGrade: 'severe' },
+      { db: 90, expectedGrade: 'profound' },
+    ];
+    for (const tc of gradeCases) {
+      const t = makeFlatThresholds(tc.db);
+      const r = await request(app)
+        .post('/api/v1/screening/audiometry')
+        .send({
+          leftThresholds: t,
+          rightThresholds: t,
+          ambientNoiseDb: 34,
+          ambientNoiseZone: 'quiet',
+          headphoneProfile: 'in_ear_wired',
+          falsePositives: 0,
+          profile: { name: `Grade ${tc.db}`, age: 45, relation: 'self' },
+          guestId: `guest-grade-${tc.db}`,
+        });
+      expect(r.status).toBe(200);
+      expect(r.body.data.result).toBe('refer');
+      expect(r.body.data.audiometry.whoGrade).toBe(tc.expectedGrade);
+      expect(r.body.data.audiometry.leftResult).toBe('refer');
+      expect(r.body.data.audiometry.rightResult).toBe('refer');
+      expect(r.body.data.audiometry.leftGrade).toBe(tc.expectedGrade);
+      expect(r.body.data.audiometry.rightGrade).toBe(tc.expectedGrade);
+    }
 
     // 3. Urgent Red Flag REFER
     const redFlagRes = await request(app)
@@ -598,5 +671,282 @@ describe('HearCare Backend API', () => {
     expect(passportRes.body.data.latestScreening.testType).toBe('audiometry');
     expect(passportRes.body.data.latestScreening.profile.name).toBe('Neema Test');
     expect(passportRes.body.data.screeningHistory[1].audiometry.whoGrade).toBe('normal');
+  });
+
+  it('supports specialist portal lifecycle, booking management, schedule/time-off/availability, and ownership', async () => {
+    const adminLogin = await request(app)
+      .post('/api/v1/admin/auth/login')
+      .send({ email: 'admin@hearcare.local', password: 'ChangeMe123!' });
+    expect(adminLogin.status).toBe(200);
+    const adminToken = adminLogin.body.token as string;
+
+    const specAuth = await loginPatient('0755222333');
+    const spec2Auth = await loginPatient('0755444555');
+    const patAuth = await loginPatient('0716333444');
+
+    const regionsRes = await request(app).get('/api/v1/regions');
+    const servicesRes = await request(app).get('/api/v1/services');
+    const regionId = regionsRes.body.data[0].id as string;
+    const serviceId = servicesRes.body.data[0].id as string;
+
+    // 1. Initial state is 'none'
+    const meNone = await request(app)
+      .get('/api/v1/specialist/me')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(meNone.status).toBe(200);
+    expect(meNone.body.data.state).toBe('none');
+
+    const appPayload = {
+      name: 'Dr. Asha Specialist',
+      title: 'Audiologist',
+      contactPhone: '0755222333',
+      facilityName: 'Mwanza Ear Care Center',
+      regionId,
+      district: 'Nyamagana',
+      addressLine: 'Kenyatta Rd',
+      clinicPhone: '0755222333',
+      serviceIds: [serviceId],
+      slotMinutes: 60,
+      weeklyHours: [
+        { dayOfWeek: 1, start: '09:00', end: '16:00' },
+        { dayOfWeek: 2, start: '09:00', end: '16:00' },
+        { dayOfWeek: 3, start: '09:00', end: '16:00' },
+        { dayOfWeek: 4, start: '09:00', end: '16:00' },
+        { dayOfWeek: 5, start: '09:00', end: '16:00' },
+      ],
+      registrationNumber: 'TZ-AUD-9901',
+      yearsExperience: 5,
+      languages: ['en', 'sw'],
+      bio: 'Audiology care in Mwanza',
+    };
+
+    // 2. Submit application -> pending
+    const apply1 = await request(app).post('/api/v1/specialist-applications').send(appPayload);
+    expect(apply1.status).toBe(201);
+    const appId1 = apply1.body.data.id as string;
+
+    const mePending = await request(app)
+      .get('/api/v1/specialist/me')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(mePending.status).toBe(200);
+    expect(mePending.body.data.state).toBe('pending');
+
+    // 3. Reject -> rejected + notification
+    const rejRes = await request(app)
+      .post(`/api/v1/admin/applications/${appId1}/reject`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ reason: 'Missing license document' });
+    expect(rejRes.status).toBe(200);
+
+    const meRejected = await request(app)
+      .get('/api/v1/specialist/me')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(meRejected.status).toBe(200);
+    expect(meRejected.body.data.state).toBe('rejected');
+    expect(meRejected.body.data.application.rejectionReason).toBe('Missing license document');
+
+    const specNotifs1 = await request(app)
+      .get('/api/v1/me/notifications')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(specNotifs1.status).toBe(200);
+    expect(specNotifs1.body.data.some((n: any) => n.type === 'application')).toBe(true);
+
+    // 4. Re-apply and approve -> approved + audiologist + notification
+    const apply2 = await request(app).post('/api/v1/specialist-applications').send(appPayload);
+    expect(apply2.status).toBe(201);
+    const appId2 = apply2.body.data.id as string;
+
+    const app2Approve = await request(app)
+      .post(`/api/v1/admin/applications/${appId2}/approve`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({});
+    expect(app2Approve.status).toBe(200);
+
+    const meApproved = await request(app)
+      .get('/api/v1/specialist/me')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(meApproved.status).toBe(200);
+    expect(meApproved.body.data.state).toBe('approved');
+    const audId = meApproved.body.data.audiologist.id as string;
+    expect(audId).toBeTruthy();
+
+    // Approve a second specialist to test ownership isolation
+    const applyOther = await request(app)
+      .post('/api/v1/specialist-applications')
+      .send({ ...appPayload, name: 'Dr. Other', contactPhone: '0755444555', clinicPhone: '0755444555', facilityName: 'Arusha Ear Clinic' });
+    expect(applyOther.status).toBe(201);
+    await request(app)
+      .post(`/api/v1/admin/applications/${applyOther.body.data.id}/approve`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({});
+
+    // Pick a future weekday
+    let targetDate = addDays(eatDateString(new Date()), 3);
+    for (let i = 0; i < 7; i++) {
+      const d = addDays(eatDateString(new Date()), 3 + i);
+      const dow = new Date(d + 'T00:00:00Z').getUTCDay();
+      if (dow >= 1 && dow <= 5) {
+        targetDate = d;
+        break;
+      }
+    }
+
+    const slotsRes = await request(app)
+      .get(`/api/v1/specialist/slots?date=${targetDate}`)
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(slotsRes.status).toBe(200);
+    expect(slotsRes.body.data.length).toBeGreaterThanOrEqual(3);
+    const [slot0, slot1, slot2] = slotsRes.body.data;
+
+    // 5. Patient books appointments -> specialist views upcoming/today/past and manages them
+    const book1 = await request(app)
+      .post('/api/v1/appointments')
+      .set('Authorization', `Bearer ${patAuth.accessToken}`)
+      .send({ audiologistId: audId, serviceId, startAt: slot0.startAt, bookedFor: { type: 'self' } });
+    expect(book1.status).toBe(201);
+    const appt1Id = book1.body.data.id as string;
+
+    const book2 = await request(app)
+      .post('/api/v1/appointments')
+      .set('Authorization', `Bearer ${patAuth.accessToken}`)
+      .send({ audiologistId: audId, serviceId, startAt: slot1.startAt, bookedFor: { type: 'self' } });
+    expect(book2.status).toBe(201);
+    const appt2Id = book2.body.data.id as string;
+
+    const upcoming = await request(app)
+      .get('/api/v1/specialist/appointments?scope=upcoming')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(upcoming.status).toBe(200);
+    expect(upcoming.body.data.some((a: any) => a.id === appt1Id)).toBe(true);
+
+    const todayList = await request(app)
+      .get('/api/v1/specialist/appointments?scope=today')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(todayList.status).toBe(200);
+
+    // Ownership guard: second specialist gets 404
+    const foreignComplete = await request(app)
+      .post(`/api/v1/specialist/appointments/${appt1Id}/complete`)
+      .set('Authorization', `Bearer ${spec2Auth.accessToken}`);
+    expect(foreignComplete.status).toBe(404);
+
+    // Complete appt1
+    const completeRes = await request(app)
+      .post(`/api/v1/specialist/appointments/${appt1Id}/complete`)
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(completeRes.status).toBe(200);
+    expect(completeRes.body.data.status).toBe('completed');
+
+    // Reschedule appt2 -> appt3
+    const reschedRes = await request(app)
+      .post(`/api/v1/specialist/appointments/${appt2Id}/reschedule`)
+      .set('Authorization', `Bearer ${specAuth.accessToken}`)
+      .send({ startAt: slot2.startAt });
+    expect(reschedRes.status).toBe(200);
+    const appt3Id = reschedRes.body.data.id as string;
+    expect(appt3Id).not.toBe(appt2Id);
+
+    // Mark appt3 as no-show
+    const noShowRes = await request(app)
+      .post(`/api/v1/specialist/appointments/${appt3Id}/no-show`)
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(noShowRes.status).toBe(200);
+    expect(noShowRes.body.data.status).toBe('no_show');
+
+    // Book appt4 and specialist cancels it -> patient gets notification
+    const book4 = await request(app)
+      .post('/api/v1/appointments')
+      .set('Authorization', `Bearer ${patAuth.accessToken}`)
+      .send({ audiologistId: audId, serviceId, startAt: slot0.startAt, bookedFor: { type: 'self' } });
+    expect(book4.status).toBe(201);
+    const appt4Id = book4.body.data.id as string;
+
+    const cancelRes = await request(app)
+      .post(`/api/v1/specialist/appointments/${appt4Id}/cancel`)
+      .set('Authorization', `Bearer ${specAuth.accessToken}`)
+      .send({ reason: 'Clinic equipment maintenance' });
+    expect(cancelRes.status).toBe(200);
+
+    const patNotifs = await request(app)
+      .get('/api/v1/me/notifications')
+      .set('Authorization', `Bearer ${patAuth.accessToken}`);
+    expect(patNotifs.status).toBe(200);
+    expect(patNotifs.body.data.some((n: any) => n.type === 'booking_cancelled')).toBe(true);
+
+    const pastList = await request(app)
+      .get('/api/v1/specialist/appointments?scope=past')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(pastList.status).toBe(200);
+    expect(pastList.body.data.some((a: any) => a.id === appt1Id && a.status === 'completed')).toBe(true);
+
+    // 6. Schedule, time-off, availability, and profile updates
+    const schedRes = await request(app)
+      .put('/api/v1/specialist/schedule')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`)
+      .send({
+        slotMinutes: 30,
+        weeklyHours: [
+          { dayOfWeek: 1, start: '08:30', end: '15:30' },
+          { dayOfWeek: 2, start: '08:30', end: '15:30' },
+          { dayOfWeek: 3, start: '08:30', end: '15:30' },
+          { dayOfWeek: 4, start: '08:30', end: '15:30' },
+          { dayOfWeek: 5, start: '08:30', end: '15:30' },
+        ],
+      });
+    expect(schedRes.status).toBe(200);
+    expect(schedRes.body.data.slotMinutes).toBe(30);
+
+    const addOff = await request(app)
+      .post('/api/v1/specialist/time-off')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`)
+      .send({ from: targetDate, to: targetDate, reason: 'Workshop' });
+    expect(addOff.status).toBe(201);
+    expect(addOff.body.data.timeOff.length).toBe(1);
+
+    const blockedSlots = await request(app)
+      .get(`/api/v1/specialist/slots?date=${targetDate}`)
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(blockedSlots.status).toBe(200);
+    expect(blockedSlots.body.data).toEqual([]);
+
+    const delOff = await request(app)
+      .delete('/api/v1/specialist/time-off/0')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(delOff.status).toBe(200);
+    expect(delOff.body.data.timeOff.length).toBe(0);
+
+    const unblockedSlots = await request(app)
+      .get(`/api/v1/specialist/slots?date=${targetDate}`)
+      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+    expect(unblockedSlots.status).toBe(200);
+    expect(unblockedSlots.body.data.length).toBeGreaterThan(0);
+
+    const pauseRes = await request(app)
+      .patch('/api/v1/specialist/availability')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`)
+      .send({ isActive: false });
+    expect(pauseRes.status).toBe(200);
+    expect(pauseRes.body.data.isActive).toBe(false);
+
+    const publicSlotsWhilePaused = await request(app).get(`/api/v1/audiologists/${audId}/slots?date=${targetDate}`);
+    expect(publicSlotsWhilePaused.status).toBe(404);
+
+    const resumeRes = await request(app)
+      .patch('/api/v1/specialist/availability')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`)
+      .send({ isActive: true });
+    expect(resumeRes.status).toBe(200);
+    expect(resumeRes.body.data.isActive).toBe(true);
+
+    const profRes = await request(app)
+      .patch('/api/v1/specialist/profile')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`)
+      .send({
+        bio: { en: 'Updated specialist bio', sw: 'Maelezo mapya ya mtaalamu' },
+        languages: ['en', 'sw'],
+        serviceIds: [serviceId],
+      });
+    expect(profRes.status).toBe(200);
+    expect(profRes.body.data.bio.en).toBe('Updated specialist bio');
   });
 });

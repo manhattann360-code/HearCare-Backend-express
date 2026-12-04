@@ -230,16 +230,17 @@ screeningRouter.post('/screening/evaluate', optionalUser, validate(evaluateSchem
 
 const AUDIOGRAM_FREQS = [125, 250, 500, 1000, 2000, 4000, 6000, 8000] as const;
 const PTA4_FREQS = ['500', '1000', '2000', '4000'] as const;
+const NORMAL_HEARING_MAX_DB = 25;
 
 const thresholdsSchema = z.object({
-  '125': z.number().min(0).max(110),
-  '250': z.number().min(0).max(110),
-  '500': z.number().min(0).max(110),
-  '1000': z.number().min(0).max(110),
-  '2000': z.number().min(0).max(110),
-  '4000': z.number().min(0).max(110),
-  '6000': z.number().min(0).max(110),
-  '8000': z.number().min(0).max(110),
+  '125': z.number().min(-10).max(120),
+  '250': z.number().min(-10).max(120),
+  '500': z.number().min(-10).max(120),
+  '1000': z.number().min(-10).max(120),
+  '2000': z.number().min(-10).max(120),
+  '4000': z.number().min(-10).max(120),
+  '6000': z.number().min(-10).max(120),
+  '8000': z.number().min(-10).max(120),
 });
 
 const audiometryBodySchema = z.object({
@@ -273,14 +274,49 @@ function calcPta4(t: Record<string, number>): number {
   return round1(sum / PTA4_FREQS.length);
 }
 
+type EarHearingGrade =
+  | 'normal'
+  | 'mild'
+  | 'moderate'
+  | 'moderately_severe'
+  | 'severe'
+  | 'profound';
+
+function classifyEarGrade(pta4: number): EarHearingGrade {
+  if (pta4 <= 25) return 'normal';
+  if (pta4 <= 40) return 'mild';
+  if (pta4 <= 55) return 'moderate';
+  if (pta4 <= 70) return 'moderately_severe';
+  if (pta4 < 90) return 'severe';
+  return 'profound';
+}
+
 function getWhoGrade(better: number, worse: number) {
-  if (better < 20 && worse >= 35) return 'unilateral' as const;
-  if (better < 20) return 'normal' as const;
-  if (better < 35) return 'mild' as const;
-  if (better < 50) return 'moderate' as const;
-  if (better < 65) return 'moderately_severe' as const;
-  if (better < 80) return 'severe' as const;
+  if (better <= 25 && worse > 40) return 'unilateral' as const;
+  if (better <= 25) return 'normal' as const;
+  if (better <= 40) return 'mild' as const;
+  if (better <= 55) return 'moderate' as const;
+  if (better <= 70) return 'moderately_severe' as const;
+  if (better < 90) return 'severe' as const;
   return 'profound' as const;
+}
+
+type CalibratedGrade = ReturnType<typeof getWhoGrade>;
+
+function getGradeLabel(grade: CalibratedGrade, lang: 'en' | 'sw'): string {
+  const labels: Record<CalibratedGrade, { en: string; sw: string }> = {
+    normal: { en: 'Normal Hearing (-10 to 25 dB)', sw: 'Usikivu wa Kawaida (-10 hadi 25 dB)' },
+    unilateral: { en: 'Unilateral Hearing Loss', sw: 'Upungufu wa Sikio Moja' },
+    mild: { en: 'Mild Hearing Loss (26–40 dB)', sw: 'Upungufu Mdogo (26–40 dB)' },
+    moderate: { en: 'Moderate Hearing Loss (41–55 dB)', sw: 'Upungufu wa Wastani (41–55 dB)' },
+    moderately_severe: {
+      en: 'Moderately Severe Hearing Loss (56–70 dB)',
+      sw: 'Upungufu Mkubwa Kiasi (56–70 dB)',
+    },
+    severe: { en: 'Severe Hearing Loss (71–90 dB)', sw: 'Upungufu Mkubwa (71–90 dB)' },
+    profound: { en: 'Profound Hearing Loss (90+ dB)', sw: 'Upungufu Mkubwa Sana (90+ dB)' },
+  };
+  return labels[grade][lang];
 }
 
 // POST /api/v1/screening/audiometry
@@ -292,6 +328,11 @@ screeningRouter.post('/screening/audiometry', optionalUser, validate(audiometryB
 
   const leftPta4 = calcPta4(body.leftThresholds);
   const rightPta4 = calcPta4(body.rightThresholds);
+  const leftGrade = classifyEarGrade(leftPta4);
+  const rightGrade = classifyEarGrade(rightPta4);
+  const leftResult: 'pass' | 'refer' = !hasRedFlags && leftPta4 <= NORMAL_HEARING_MAX_DB ? 'pass' : 'refer';
+  const rightResult: 'pass' | 'refer' = !hasRedFlags && rightPta4 <= NORMAL_HEARING_MAX_DB ? 'pass' : 'refer';
+
   const betterEarPta4 = round1(Math.min(leftPta4, rightPta4));
   const worseEarPta4 = round1(Math.max(leftPta4, rightPta4));
   const whoGrade = getWhoGrade(betterEarPta4, worseEarPta4);
@@ -313,21 +354,12 @@ screeningRouter.post('/screening/audiometry', optionalUser, validate(audiometryB
         ? 'moderate'
         : 'high';
 
-  const maxSpeechFreqDb = Math.max(
-    ...PTA4_FREQS.flatMap((k) => [body.leftThresholds[k], body.rightThresholds[k]]),
-  );
-
-  const isPass =
-    !hasRedFlags &&
-    betterEarPta4 < 20 &&
-    worseEarPta4 < 25 &&
-    !asymmetryDetected &&
-    maxSpeechFreqDb < 30;
+  const isPass = !hasRedFlags && leftResult === 'pass' && rightResult === 'pass';
 
   const result: 'pass' | 'refer' = isPass ? 'pass' : 'refer';
 
   let severity: 'low_risk' | 'mild_moderate' | 'significant' = 'low_risk';
-  if (hasRedFlags || worseEarPta4 >= 35 || asymmetryDetected) {
+  if (hasRedFlags || worseEarPta4 > 40 || asymmetryDetected) {
     severity = 'significant';
   } else if (!isPass || highFreqDropDetected) {
     severity = 'mild_moderate';
@@ -337,15 +369,22 @@ screeningRouter.post('/screening/audiometry', optionalUser, validate(audiometryB
   if (lang === 'sw') {
     if (hasRedFlags) {
       recommendations.push('Una dalili za dharura (kupoteza kusikia ghafla au maumivu/usaha). Tafadhali muone daktari wa ENT au mtaalamu wa kusikia leo haraka iwezekanavyo.');
-    } else if (isPass && !highFreqDropDetected) {
-      recommendations.push('Kipimo chako cha awali cha mawimbi ya sauti kiko ndani ya kiwango cha kawaida katika masikio yote mawili.');
-      recommendations.push('Endelea kulinda masikio yako dhidi ya sauti kubwa kupita kiasi na fanya uchunguzi wa kawaida mara moja kwa mwaka.');
     } else {
+      recommendations.push(
+        rightResult === 'pass'
+          ? `Sikio la Kulia: FAULU — ${getGradeLabel(rightGrade, 'sw')} (PTA ${rightPta4} dB HL).`
+          : `Sikio la Kulia: RUFAA — ${getGradeLabel(rightGrade, 'sw')} (PTA ${rightPta4} dB HL). Uchunguzi wa mtaalamu unapendekezwa.`,
+      );
+      recommendations.push(
+        leftResult === 'pass'
+          ? `Sikio la Kushoto: FAULU — ${getGradeLabel(leftGrade, 'sw')} (PTA ${leftPta4} dB HL).`
+          : `Sikio la Kushoto: RUFAA — ${getGradeLabel(leftGrade, 'sw')} (PTA ${leftPta4} dB HL). Uchunguzi wa mtaalamu unapendekezwa.`,
+      );
       if (asymmetryDetected) {
         recommendations.push('Kuna tofauti kubwa ya usikivu kati ya sikio la kushoto na la kulia. Ni muhimu kufanyiwa uchunguzi wa kliniki na mtaalamu wa ENT au audiologist.');
       }
-      if (betterEarPta4 >= 20 || worseEarPta4 >= 25) {
-        recommendations.push('Wastani wako wa awali unaonyesha dalili za kupungua kwa usikivu. Weka miadi kwa kipimo rasmi cha kliniki (PTA).');
+      if (isPass && !highFreqDropDetected) {
+        recommendations.push('Endelea kulinda masikio yako dhidi ya sauti kubwa kupita kiasi na fanya uchunguzi wa kawaida mara moja kwa mwaka.');
       }
       if (highFreqDropDetected) {
         recommendations.push('Kuna kupungua kwa usikivu kwenye sauti za juu (4000–8000 Hz), jambo linaloweza kusababishwa na kelele au uchovu wa sikio la ndani.');
@@ -357,15 +396,22 @@ screeningRouter.post('/screening/audiometry', optionalUser, validate(audiometryB
   } else {
     if (hasRedFlags) {
       recommendations.push('You reported urgent ear symptoms (sudden hearing loss or severe ear pain/drainage). Please see an ENT doctor or audiologist immediately today.');
-    } else if (isPass && !highFreqDropDetected) {
-      recommendations.push('Your pure-tone screening thresholds are within the normal screening range in both ears.');
-      recommendations.push('Keep protecting your ears from loud noise and repeat a routine check once a year.');
     } else {
+      recommendations.push(
+        rightResult === 'pass'
+          ? `Right Ear: PASS — ${getGradeLabel(rightGrade, 'en')} (PTA ${rightPta4} dB HL).`
+          : `Right Ear: REFER — ${getGradeLabel(rightGrade, 'en')} (PTA ${rightPta4} dB HL). Clinical assessment recommended.`,
+      );
+      recommendations.push(
+        leftResult === 'pass'
+          ? `Left Ear: PASS — ${getGradeLabel(leftGrade, 'en')} (PTA ${leftPta4} dB HL).`
+          : `Left Ear: REFER — ${getGradeLabel(leftGrade, 'en')} (PTA ${leftPta4} dB HL). Clinical assessment recommended.`,
+      );
       if (asymmetryDetected) {
         recommendations.push('A noticeable difference was detected between your left and right ears. Prompt clinical evaluation by an audiologist or ENT specialist is recommended.');
       }
-      if (betterEarPta4 >= 20 || worseEarPta4 >= 25) {
-        recommendations.push('Your screening average indicates possible hearing loss. Book a diagnostic pure-tone audiometry (PTA) visit with a verified audiologist.');
+      if (isPass && !highFreqDropDetected) {
+        recommendations.push('Keep protecting your ears from loud noise and repeat a routine check once a year.');
       }
       if (highFreqDropDetected) {
         recommendations.push('Reduced sensitivity was noted at high pitches (4000–8000 Hz), which can affect clarity in noisy rooms and warrants ear protection and professional review.');
@@ -395,6 +441,10 @@ screeningRouter.post('/screening/audiometry', optionalUser, validate(audiometryB
     rightNoResponse: body.rightNoResponse ?? {},
     leftPta4,
     rightPta4,
+    leftGrade,
+    rightGrade,
+    leftResult,
+    rightResult,
     betterEarPta4,
     worseEarPta4,
     whoGrade,

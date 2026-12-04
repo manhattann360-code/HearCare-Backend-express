@@ -253,7 +253,7 @@ export const RefreshToken = model('RefreshToken', refreshSchema);
 const notificationSchema = new Schema(
   {
     user: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
-    type: { type: String, enum: ['reminder', 'booking_confirmed', 'booking_cancelled', 'article'], required: true },
+    type: { type: String, enum: ['reminder', 'booking_confirmed', 'booking_cancelled', 'article', 'application'], required: true },
     title: String,
     body: String,
     data: { type: Schema.Types.Mixed, default: {} },
