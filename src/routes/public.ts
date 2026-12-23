@@ -7,7 +7,7 @@ import { config } from '../config';
 import {
   Appointment, Article, Audiologist, Notification, Region, RefreshToken, Service, SpecialistApplication, Topic, User,
 } from '../models';
-import { optionalUser, requireUser, validate, zodToError } from '../middleware';
+import { optionalUser, requirePhoneVerified, requireUser, validate, zodToError } from '../middleware';
 import { AppError, badRequest, conflict, notFound } from '../utils/errors';
 import { escapeRegex, loc, normalizePhone, reqLang } from '../utils/text';
 import { addDays, eatDateString, isDateString, daysBetween, slotLabel } from '../utils/time';
@@ -64,24 +64,49 @@ publicRouter.get('/tips/today', (req, res) => {
 const authLimiter = rateLimit({ windowMs: 15 * 60_000, limit: config.NODE_ENV === 'test' ? 1000 : 30, standardHeaders: true, legacyHeaders: false });
 
 publicRouter.post(
-  '/auth/request-otp',
+  '/auth/google',
+  authLimiter,
+  validate(
+    z.object({
+      idToken: z.string().min(10, 'Google sign-in token is required'),
+      role: z.enum(['client', 'specialist']).optional(),
+    }),
+  ),
+  async (req, res) => {
+    res.json(await auth.loginWithGoogle(req.body.idToken, req.body.role));
+  },
+);
+
+publicRouter.post(
+  '/auth/role',
+  requireUser,
+  validate(z.object({ role: z.enum(['client', 'specialist']) })),
+  async (req, res) => {
+    res.json(ok(await auth.selectUserRole(req.userId!, req.body.role)));
+  },
+);
+
+publicRouter.post(
+  '/auth/phone/request-otp',
+  requireUser,
   authLimiter,
   validate(z.object({ phone: z.string().min(9).max(20) })),
   async (req, res) => {
     const phone = normalizePhone(req.body.phone);
     if (!phone) throw badRequest('Please enter a valid Tanzanian phone number, e.g. 0712 345 678.');
-    res.json(await auth.requestOtp(phone));
+    res.json(await auth.requestPhoneVerificationOtp(req.userId!, phone));
   },
 );
 
 publicRouter.post(
-  '/auth/verify-otp',
+  '/auth/phone/verify-otp',
+  requireUser,
   authLimiter,
   validate(z.object({ phone: z.string(), code: z.string().regex(/^\d{4,8}$/, 'Enter the numeric code') })),
   async (req, res) => {
     const phone = normalizePhone(req.body.phone);
     if (!phone) throw badRequest('Invalid phone number.');
-    res.json(await auth.verifyOtp(phone, req.body.code));
+    res.json(await auth.verifyPhoneForUser(req.userId!, phone, req.body.code));
   },
 );
 
@@ -108,14 +133,16 @@ publicRouter.patch(
       regionId: z.string().nullable().optional(),
       language: z.enum(['en', 'sw']).optional(),
       remindersEnabled: z.boolean().optional(),
+      usesHearingAid: z.boolean().optional(),
     }),
   ),
   async (req, res) => {
-    const { name, regionId, language, remindersEnabled } = req.body;
+    const { name, regionId, language, remindersEnabled, usesHearingAid } = req.body;
     const upd: Record<string, unknown> = {};
     if (name !== undefined) upd.name = name;
     if (language) upd.language = language;
     if (remindersEnabled !== undefined) upd.remindersEnabled = remindersEnabled;
+    if (usesHearingAid !== undefined) upd.usesHearingAid = usesHearingAid;
     if (regionId !== undefined) {
       if (regionId && !(isValidObjectId(regionId) && (await Region.exists({ _id: regionId })))) {
         throw badRequest('Unknown region.');
@@ -141,7 +168,16 @@ publicRouter.delete('/me', requireUser, async (req, res) => {
     Notification.deleteMany({ user: req.userId }),
     User.updateOne(
       { _id: req.userId },
-      { name: 'Deleted user', phone: `deleted:${req.userId}`, pushTokens: [], savedArticles: [], deletedAt: now },
+      {
+        $set: {
+          name: 'Deleted user',
+          pushTokens: [],
+          savedArticles: [],
+          phoneVerifiedAt: null,
+          deletedAt: now,
+        },
+        $unset: { phone: '', googleId: '', email: '' },
+      },
     ),
   ]);
   res.json({ ok: true });
@@ -328,12 +364,13 @@ const bookSchema = z.object({
     })
     .optional(),
   note: z.string().max(300).optional(),
+  followUpReason: z.string().max(200).optional(),
   remindersEnabled: z.boolean().optional(),
 });
 
 const apptPopulate = [{ path: 'audiologist', select: 'name photoUrl' }];
 
-publicRouter.post('/appointments', requireUser, validate(bookSchema), async (req, res) => {
+publicRouter.post('/appointments', requireUser, requirePhoneVerified, validate(bookSchema), async (req, res) => {
   const lang = reqLang(req);
   const key = req.header('Idempotency-Key') || undefined;
   const appt = await createAppointment(req.userId!, { ...req.body, idempotencyKey: key }, lang);
@@ -440,7 +477,7 @@ const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use time like 09:00'
 const specialistAppPublicSchema = z.object({
   name: z.string().trim().min(2, 'Please enter your full name').max(100),
   title: z.string().trim().min(2).max(60).default('Audiologist'),
-  contactPhone: z.string().trim().min(9, 'Please enter a valid contact phone number').max(20),
+  contactPhone: z.string().trim().max(20).optional().default(''),
   facilityName: z.string().trim().min(2, 'Please enter your hospital or clinic name').max(120),
   regionId: z.string().refine(isValidObjectId, 'Please select a valid region'),
   district: z.string().trim().max(80).default(''),
@@ -468,6 +505,8 @@ const specialistAppPublicSchema = z.object({
 
 publicRouter.post(
   '/specialist-applications',
+  requireUser,
+  requirePhoneVerified,
   applicationLimiter,
   (req, res, next) => {
     if (req.is('multipart/form-data')) {
@@ -477,6 +516,17 @@ publicRouter.post(
   },
   async (req, res) => {
     const lang = reqLang(req);
+    const submitter = await User.findById(req.userId);
+    if (!submitter || submitter.deletedAt || !submitter.phone || !submitter.phoneVerifiedAt) {
+      throw badRequest('Please verify your phone number before submitting a specialist application.');
+    }
+    if (submitter.role !== 'specialist') {
+      throw conflict(
+        'ROLE_CONFLICT',
+        'Only Clinic / ENT / Audiologist accounts can submit a specialist application. Please sign in with a specialist Google account.',
+      );
+    }
+
     let rawBody: unknown = req.body;
     if (req.body && typeof req.body.payload === 'string') {
       try {
@@ -490,10 +540,8 @@ publicRouter.post(
     if (!parsed.success) throw zodToError(parsed.error);
     const b = parsed.data;
 
-    const contactPhone = normalizePhone(b.contactPhone);
-    if (!contactPhone) {
-      throw badRequest('Please enter a valid Tanzanian phone number, e.g. 0712 345 678.');
-    }
+    // Always bind the application's contactPhone to the authenticated user's verified phone.
+    const contactPhone = submitter.phone;
 
     const clinicPhoneNormalized = b.clinicPhone ? (normalizePhone(b.clinicPhone) ?? b.clinicPhone) : '';
     const uniqueServices = [...new Set(b.serviceIds)];
@@ -501,13 +549,24 @@ publicRouter.post(
     const [regionExists, activeServiceCount, pendingApp, registeredExists] = await Promise.all([
       Region.exists({ _id: b.regionId }),
       Service.countDocuments({ _id: { $in: uniqueServices }, isActive: true }),
-      SpecialistApplication.findOne({ contactPhone, status: 'pending' }),
-      Audiologist.exists({ contactPhone, isActive: true, verifiedAt: { $ne: null } }),
+      SpecialistApplication.findOne({
+        $or: [{ user: submitter._id }, { contactPhone }],
+        status: 'pending',
+      }),
+      Audiologist.exists({
+        $or: [{ user: submitter._id }, { contactPhone }],
+        isActive: true,
+        verifiedAt: { $ne: null },
+      }),
     ]);
 
     if (!regionExists) throw badRequest('Please select a valid region.');
     if (activeServiceCount !== uniqueServices.length) throw badRequest('Please choose valid services.');
     if (pendingApp) {
+      if (!pendingApp.user) {
+        pendingApp.user = submitter._id;
+        await pendingApp.save();
+      }
       // Idempotent: a retry after a slow/timed-out request returns the existing application.
       return res.status(200).json(
         ok({
@@ -525,7 +584,7 @@ publicRouter.post(
     if (registeredExists) {
       throw conflict(
         'ALREADY_REGISTERED',
-        'A specialist with this phone number is already registered on HearCare.',
+        'A specialist with this account or phone number is already registered on HearCare.',
       );
     }
 
@@ -533,6 +592,8 @@ publicRouter.post(
     if (req.file) {
       const saved = await saveImage(req.file.buffer, req.file.originalname);
       photoUrl = toRelativeMedia(saved.url);
+    } else if (submitter.photoUrl) {
+      photoUrl = submitter.photoUrl;
     }
 
     const bio =
@@ -541,6 +602,7 @@ publicRouter.post(
         : { en: b.bio.en || b.bio.sw || '', sw: b.bio.sw || '' };
 
     const app = await SpecialistApplication.create({
+      user: submitter._id,
       status: 'pending',
       name: b.name,
       title: b.title || 'Audiologist',

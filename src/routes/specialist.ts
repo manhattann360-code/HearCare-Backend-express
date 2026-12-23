@@ -5,6 +5,10 @@ import { z } from 'zod';
 import {
   Appointment,
   Audiologist,
+  ClinicalRecord,
+  HearingAidCheck,
+  HelpRequest,
+  PatientCheckIn,
   Service,
   SpecialistApplication,
   User,
@@ -36,7 +40,10 @@ async function resolveSpecialist(userId: string) {
   const user = await User.findById(userId);
   if (!user) throw unauthorized();
 
-  const application = await SpecialistApplication.findOne({ contactPhone: user.phone })
+  const matchOr: Record<string, unknown>[] = [{ user: user._id }];
+  if (user.phone) matchOr.push({ contactPhone: user.phone });
+
+  const application = await SpecialistApplication.findOne({ $or: matchOr })
     .sort({ createdAt: -1 })
     .populate('region', 'name')
     .populate('services', 'name');
@@ -49,7 +56,7 @@ async function resolveSpecialist(userId: string) {
 
   if (!audiologist) {
     audiologist = await Audiologist.findOne({
-      contactPhone: user.phone,
+      $or: matchOr,
       verifiedAt: { $ne: null },
     })
       .populate('clinic', 'name')
@@ -171,46 +178,381 @@ specialistRouter.get('/appointments', async (req, res) => {
   const items = await Appointment.find(filter)
     .sort({ startAt: sortDir })
     .limit(100)
-    .populate('patient', 'name phone');
+    .populate('patient', 'name phone usesHearingAid');
+
+  // Attach latest check-in per patient (within 14 days) so audiologist sees pre-visit status
+  const patientIds = Array.from(
+    new Set(items.map((a: any) => String(a.patient?._id ?? a.patient)).filter(Boolean)),
+  );
+  const recentCheckIns = patientIds.length
+    ? await PatientCheckIn.find({
+        patient: { $in: patientIds },
+        createdAt: { $gte: new Date(now.getTime() - 14 * MS.DAY) },
+      })
+        .sort({ createdAt: -1 })
+        .lean()
+    : [];
+  const latestCheckInByPatient = new Map<string, any>();
+  for (const ci of recentCheckIns) {
+    const pid = String(ci.patient);
+    if (!latestCheckInByPatient.has(pid)) latestCheckInByPatient.set(pid, ci);
+  }
 
   res.json(
     ok(
-      items.map((a: any) => ({
-        id: a.id,
-        status: a.status,
-        startAt: a.startAt.toISOString(),
-        endAt: a.endAt.toISOString(),
-        patient: {
-          name: a.patient?.name || '',
-          phone: a.patient?.phone || '',
-        },
-        serviceId: String(a.service),
-        serviceName: loc(a.snap?.serviceName, lang),
-        bookedFor: a.bookedFor ?? { type: 'self', name: '', ageYears: null },
-        note: a.note ?? '',
-        cancelledBy: a.cancelledBy ?? null,
-        cancelReason: a.cancelReason ?? null,
-      })),
+      items.map((a: any) => {
+        const pid = String(a.patient?._id ?? a.patient);
+        const ci = latestCheckInByPatient.get(pid);
+        return {
+          id: a.id,
+          status: a.status,
+          startAt: a.startAt.toISOString(),
+          endAt: a.endAt.toISOString(),
+          patient: {
+            id: pid,
+            name: a.patient?.name || '',
+            phone: a.patient?.phone || '',
+            usesHearingAid: Boolean(a.patient?.usesHearingAid),
+          },
+          serviceId: String(a.service),
+          serviceName: loc(a.snap?.serviceName, lang),
+          bookedFor: a.bookedFor ?? { type: 'self', name: '', ageYears: null },
+          note: a.note ?? '',
+          followUpReason: a.followUpReason ?? '',
+          followUpOutcome: a.followUpOutcome
+            ? {
+                completedAt: a.followUpOutcome.completedAt?.toISOString?.() ?? null,
+                interventions: a.followUpOutcome.interventions ?? [],
+                otherInterventionNote: a.followUpOutcome.otherInterventionNote ?? '',
+                recommendations: a.followUpOutcome.recommendations ?? '',
+                nextAppointmentDate: a.followUpOutcome.nextAppointmentDate?.toISOString?.() ?? null,
+                nextAppointmentId: a.followUpOutcome.nextAppointmentId
+                  ? String(a.followUpOutcome.nextAppointmentId)
+                  : null,
+                nextCareReason: a.followUpOutcome.nextCareReason ?? '',
+              }
+            : null,
+          latestCheckIn: ci
+            ? {
+                id: String(ci._id),
+                hearingStatus: ci.hearingStatus,
+                communication: ci.communication,
+                symptoms: ci.symptoms ?? [],
+                note: ci.note ?? '',
+                hasRedFlags: Boolean(ci.hasRedFlags),
+                createdAt: ci.createdAt?.toISOString?.() ?? null,
+              }
+            : null,
+          cancelledBy: a.cancelledBy ?? null,
+          cancelReason: a.cancelReason ?? null,
+        };
+      }),
     ),
   );
 });
 
-// POST /api/v1/specialist/appointments/:id/complete | no-show
-for (const [action, nextStatus] of [
-  ['complete', 'completed'],
-  ['no-show', 'no_show'],
-] as const) {
-  specialistRouter.post(`/appointments/:id/${action}`, async (req, res) => {
+const followUpOutcomeSchema = z.object({
+  interventions: z
+    .array(
+      z.enum([
+        'assessment_performed',
+        'hearing_aid_checked',
+        'fine_tuning_performed',
+        'problem_addressed',
+        'counseling_provided',
+        'other_intervention',
+      ]),
+    )
+    .optional(),
+  otherInterventionNote: z.string().trim().max(300).optional(),
+  recommendations: z.string().trim().max(1000).optional(),
+  nextAppointmentDate: z.preprocess(
+    (v) => (v === '' || v === null || v === undefined ? null : v),
+    z.coerce.date().nullable(),
+  ).optional(),
+  nextCareReason: z.string().trim().max(200).optional(),
+  bookNextSlotStartAt: z.preprocess(
+    (v) => (v === '' || v === null || v === undefined ? null : v),
+    z.coerce.date().nullable(),
+  ).optional(),
+});
+
+// POST /api/v1/specialist/appointments/:id/complete (with optional structured Follow-Up Outcome)
+specialistRouter.post(
+  '/appointments/:id/complete',
+  validate(followUpOutcomeSchema),
+  async (req, res) => {
+    const lang = reqLang(req);
     const { audiologist } = await requireApprovedAudiologist(req.userId!);
-    const appt = await ownApptById(req.params.id, audiologist._id);
+    const appt = await ownApptById(String(req.params.id), audiologist._id);
     if (appt.status !== 'confirmed') {
-      throw conflict('VALIDATION_ERROR', 'Only confirmed appointments can be updated.');
+      throw conflict('VALIDATION_ERROR', 'Only confirmed appointments can be completed.');
     }
-    appt.status = nextStatus;
+
+    const b = req.body as z.infer<typeof followUpOutcomeSchema>;
+    const hasOutcomePayload = Boolean(
+      (b.interventions && b.interventions.length > 0) ||
+        b.recommendations?.trim() ||
+        b.nextAppointmentDate ||
+        b.bookNextSlotStartAt,
+    );
+
+    let nextAppointmentId: any = null;
+    let nextAppointmentDate = b.nextAppointmentDate ?? null;
+
+    if (b.bookNextSlotStartAt) {
+      const nextAppt = await createAppointment(
+        String(appt.patient),
+        {
+          audiologistId: String(audiologist._id),
+          serviceId: String(appt.service),
+          startAt: b.bookNextSlotStartAt,
+          bookedFor: appt.bookedFor as any,
+          followUpReason: b.nextCareReason || 'Follow-up review',
+          remindersEnabled: appt.remindersEnabled,
+        },
+        lang,
+        { skipLimit: true },
+      );
+      nextAppointmentId = nextAppt._id;
+      nextAppointmentDate = nextAppt.startAt;
+    }
+
+    appt.status = 'completed';
+    if (hasOutcomePayload) {
+      const interventions = b.interventions ?? [];
+      appt.set('followUpOutcome', {
+        completedAt: new Date(),
+        completedBy: audiologist._id,
+        interventions,
+        otherInterventionNote: b.otherInterventionNote ?? '',
+        recommendations: b.recommendations ?? '',
+        nextAppointmentDate,
+        nextAppointmentId,
+        nextCareReason: b.nextCareReason ?? '',
+      });
+
+      // Auto-enable hearing-aid mode if audiologist checked/tuned a hearing aid
+      if (
+        interventions.includes('hearing_aid_checked') ||
+        interventions.includes('fine_tuning_performed')
+      ) {
+        await User.updateOne({ _id: appt.patient }, { $set: { usesHearingAid: true } });
+      }
+
+      // Also save a clinic_outcome ClinicalRecord in the patient's Passport if a target follow-up date was set without direct booking
+      if (nextAppointmentDate && !nextAppointmentId) {
+        await ClinicalRecord.create({
+          patient: appt.patient,
+          source: 'clinic_outcome',
+          category: 'follow_up_plan',
+          title: b.nextCareReason?.trim() || 'Audiology Follow-Up Summary',
+          clinicName: appt.snap?.clinicName ?? '',
+          specialistName: audiologist.name,
+          visitDate: appt.startAt,
+          nextFollowUpDate: nextAppointmentDate,
+          nextFollowUpReason: b.nextCareReason ?? '',
+          findingsNotes: interventions.join(', '),
+          managementPlan: b.recommendations ?? '',
+          remindersEnabled: true,
+        });
+      }
+
+      // Notify patient that their follow-up outcome is ready
+      const patientDoc = await User.findById(appt.patient, { language: 1 }).lean();
+      const pLang = patientDoc?.language === 'sw' ? 'sw' : 'en';
+      void notifyUser(String(appt.patient), {
+        type: 'follow_up_outcome',
+        title:
+          pLang === 'sw'
+            ? 'Muhtasari wa ufuatiliaji wako uko tayari'
+            : 'Your follow-up summary is ready',
+        body:
+          b.recommendations?.trim() ||
+          (pLang === 'sw'
+            ? `${audiologist.name} amekamilisha kumbukumbu za ziara yako.`
+            : `${audiologist.name} completed your follow-up notes.`),
+        data: { appointmentId: String(appt._id) },
+        push: true,
+      }).catch(() => {});
+    }
+
     await appt.save();
-    res.json(ok({ ok: true, status: appt.status }));
-  });
-}
+    res.json(
+      ok({
+        ok: true,
+        status: appt.status,
+        nextAppointmentId: nextAppointmentId ? String(nextAppointmentId) : null,
+      }),
+    );
+  },
+);
+
+// POST /api/v1/specialist/appointments/:id/no-show
+specialistRouter.post('/appointments/:id/no-show', async (req, res) => {
+  const { audiologist } = await requireApprovedAudiologist(req.userId!);
+  const appt = await ownApptById(req.params.id, audiologist._id);
+  if (appt.status !== 'confirmed') {
+    throw conflict('VALIDATION_ERROR', 'Only confirmed appointments can be updated.');
+  }
+  appt.status = 'no_show';
+  appt.set('reminders.sentMissed', true);
+  await appt.save();
+
+  const patientDoc = await User.findById(appt.patient, { language: 1 }).lean();
+  const pLang = patientDoc?.language === 'sw' ? 'sw' : 'en';
+  void notifyUser(String(appt.patient), {
+    type: 'missed_appointment',
+    title:
+      pLang === 'sw'
+        ? 'Ulipitwa na miadi — ungependa kupanga upya?'
+        : 'Missed appointment — Would you like to reschedule?',
+    body:
+      pLang === 'sw'
+        ? `Miadi yako na ${audiologist.name} haikufanyika. Gusa kupanga tarehe mpya.`
+        : `Your visit with ${audiologist.name} was marked missed. Tap to reschedule.`,
+    data: { appointmentId: String(appt._id), action: 'reschedule' },
+    push: true,
+  }).catch(() => {});
+
+  res.json(ok({ ok: true, status: appt.status }));
+});
+
+// GET /api/v1/specialist/care-inbox (Check-ins, Hearing-Aid reports, Need Help requests)
+specialistRouter.get('/care-inbox', async (req, res) => {
+  const { audiologist } = await requireApprovedAudiologist(req.userId!);
+  const matchOr = [{ audiologist: audiologist._id }, { clinic: audiologist.clinic }];
+
+  const [checkIns, hearingAidChecks, helpRequests] = await Promise.all([
+    PatientCheckIn.find({ $or: matchOr })
+      .sort({ createdAt: -1 })
+      .limit(30)
+      .populate('patient', 'name phone')
+      .lean(),
+    HearingAidCheck.find({ $or: matchOr })
+      .sort({ createdAt: -1 })
+      .limit(30)
+      .populate('patient', 'name phone')
+      .lean(),
+    HelpRequest.find({
+      $or: [...matchOr, { clinic: null, audiologist: null }],
+    })
+      .sort({ createdAt: -1 })
+      .limit(30)
+      .populate('patient', 'name phone')
+      .lean(),
+  ]);
+
+  res.json(
+    ok({
+      checkIns: checkIns.map((c: any) => ({
+        id: String(c._id),
+        patientName: c.patient?.name || 'Patient',
+        patientPhone: c.patient?.phone || '',
+        hearingStatus: c.hearingStatus,
+        communication: c.communication,
+        symptoms: c.symptoms ?? [],
+        note: c.note ?? '',
+        hasRedFlags: Boolean(c.hasRedFlags),
+        createdAt: c.createdAt?.toISOString?.() ?? null,
+      })),
+      hearingAidChecks: hearingAidChecks.map((h: any) => ({
+        id: String(h._id),
+        patientName: h.patient?.name || 'Patient',
+        patientPhone: h.patient?.phone || '',
+        dailyHours: h.dailyHours,
+        comfort: h.comfort,
+        sound: h.sound,
+        problems: h.problems ?? [],
+        otherProblemNote: h.otherProblemNote ?? '',
+        status: h.status,
+        clinicResponse: h.clinicResponse ?? '',
+        createdAt: h.createdAt?.toISOString?.() ?? null,
+      })),
+      helpRequests: helpRequests.map((r: any) => ({
+        id: String(r._id),
+        patientName: r.patient?.name || 'Patient',
+        patientPhone: r.patient?.phone || '',
+        category: r.category,
+        message: r.message ?? '',
+        preferredContact: r.preferredContact ?? 'call',
+        status: r.status,
+        clinicResponse: r.clinicResponse ?? '',
+        respondedAt: r.respondedAt?.toISOString?.() ?? null,
+        createdAt: r.createdAt?.toISOString?.() ?? null,
+      })),
+    }),
+  );
+});
+
+// PATCH /api/v1/specialist/help-requests/:id
+specialistRouter.patch(
+  '/help-requests/:id',
+  validate(
+    z.object({
+      status: z.enum(['open', 'in_progress', 'resolved']),
+      clinicResponse: z.string().trim().max(500).optional(),
+    }),
+  ),
+  async (req, res) => {
+    const { audiologist } = await requireApprovedAudiologist(req.userId!);
+    if (!isValidObjectId(req.params.id)) throw notFound('Help request not found.');
+    const doc = await HelpRequest.findById(req.params.id);
+    if (!doc) throw notFound('Help request not found.');
+
+    doc.status = req.body.status;
+    if (req.body.clinicResponse !== undefined) doc.clinicResponse = req.body.clinicResponse;
+    doc.respondedAt = new Date();
+    if (!doc.audiologist) doc.audiologist = audiologist._id;
+    await doc.save();
+
+    if (req.body.clinicResponse?.trim() || req.body.status === 'resolved') {
+      void notifyUser(String(doc.patient), {
+        type: 'help_request',
+        title: `Clinic update from ${audiologist.name}`,
+        body: req.body.clinicResponse?.trim() || 'Your help request has been updated.',
+        data: { helpRequestId: String(doc._id) },
+        push: true,
+      }).catch(() => {});
+    }
+
+    res.json(ok({ id: String(doc._id), status: doc.status, clinicResponse: doc.clinicResponse }));
+  },
+);
+
+// PATCH /api/v1/specialist/hearing-aid-checks/:id
+specialistRouter.patch(
+  '/hearing-aid-checks/:id',
+  validate(
+    z.object({
+      status: z.enum(['submitted', 'reviewed', 'resolved']),
+      clinicResponse: z.string().trim().max(500).optional(),
+    }),
+  ),
+  async (req, res) => {
+    const { audiologist } = await requireApprovedAudiologist(req.userId!);
+    if (!isValidObjectId(req.params.id)) throw notFound('Hearing-aid check not found.');
+    const doc = await HearingAidCheck.findById(req.params.id);
+    if (!doc) throw notFound('Hearing-aid check not found.');
+
+    doc.status = req.body.status;
+    if (req.body.clinicResponse !== undefined) doc.clinicResponse = req.body.clinicResponse;
+    doc.respondedAt = new Date();
+    await doc.save();
+
+    if (req.body.clinicResponse?.trim() || req.body.status === 'resolved') {
+      void notifyUser(String(doc.patient), {
+        type: 'hearing_aid_alert',
+        title: `Hearing-aid update from ${audiologist.name}`,
+        body: req.body.clinicResponse?.trim() || 'Your audiologist reviewed your hearing-aid check.',
+        data: { hearingAidCheckId: String(doc._id) },
+        push: true,
+      }).catch(() => {});
+    }
+
+    res.json(ok({ id: String(doc._id), status: doc.status, clinicResponse: doc.clinicResponse }));
+  },
+);
 
 // POST /api/v1/specialist/appointments/:id/cancel
 specialistRouter.post(
@@ -259,7 +601,8 @@ specialistRouter.post(
       { skipLimit: true },
     );
 
-    old.status = 'cancelled';
+    old.status = 'rescheduled';
+    old.rescheduledTo = created._id;
     old.cancelledBy = 'clinic';
     old.cancelReason = 'Rescheduled by specialist';
     await old.save();

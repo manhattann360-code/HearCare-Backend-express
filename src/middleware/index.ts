@@ -2,6 +2,7 @@ import { Request, Response, NextFunction, RequestHandler } from 'express';
 import jwt from 'jsonwebtoken';
 import { ZodSchema, ZodError } from 'zod';
 import { config, isProd, isTest } from '../config';
+import { User } from '../models';
 import { AppError, unauthorized, badRequest } from '../utils/errors';
 import { logger } from '../utils/logger';
 
@@ -38,6 +39,20 @@ export const requireUser: RequestHandler = (req, _res, next) => {
   const t = bearer(req);
   if (!t) throw unauthorized();
   req.userId = verify(t, 'patient');
+  next();
+};
+
+export const requirePhoneVerified: RequestHandler = async (req, _res, next) => {
+  if (!req.userId) throw unauthorized();
+  const user = await User.findById(req.userId, { phone: 1, phoneVerifiedAt: 1, deletedAt: 1 }).lean();
+  if (!user || user.deletedAt) throw unauthorized('Your session has expired. Please sign in again.');
+  if (!user.phone || !user.phoneVerifiedAt) {
+    throw new AppError(
+      403,
+      'PHONE_VERIFICATION_REQUIRED',
+      'Please verify your phone number to continue.',
+    );
+  }
   next();
 };
 

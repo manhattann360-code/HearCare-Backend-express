@@ -40,3 +40,84 @@ export async function streamImage(id: string) {
   if (!files.length) return null;
   return { stream: bucket().openDownloadStream(oid), length: files[0].length };
 }
+
+function clinicalBucket() {
+  const db = mongoose.connection.db;
+  if (!db) throw new Error('Database not connected');
+  return new mongoose.mongo.GridFSBucket(db, { bucketName: 'clinical_files' });
+}
+
+/**
+ * Store a patient clinical document (PDF or image) in a private GridFS bucket.
+ * Never exposed on the public /media route — always streamed through an auth-checked endpoint.
+ */
+export async function savePrivateDocument(
+  buffer: Buffer,
+  filename = 'document',
+  mimeType = 'application/octet-stream',
+): Promise<{ mediaId: string; fileName: string; mimeType: string; sizeBytes: number }> {
+  let out: Buffer;
+  let finalMime = mimeType;
+  let finalName = filename.replace(/[^\w.\-() ]+/g, '_').slice(0, 120) || 'document';
+
+  if (mimeType === 'application/pdf') {
+    if (buffer.length < 5 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+      throw new AppError(400, 'VALIDATION_ERROR', 'That file is not a valid PDF document.');
+    }
+    out = buffer;
+    if (!finalName.toLowerCase().endsWith('.pdf')) finalName += '.pdf';
+  } else if (/^image\/(jpeg|jpg|png|webp)$/.test(mimeType)) {
+    try {
+      out = await sharp(buffer, { failOn: 'none' })
+        .rotate()
+        .resize({ width: 2000, withoutEnlargement: true })
+        .webp({ quality: 85 })
+        .toBuffer();
+      finalMime = 'image/webp';
+      finalName = finalName.replace(/\.[^.]+$/, '') + '.webp';
+    } catch {
+      throw new AppError(400, 'VALIDATION_ERROR', 'That file is not a valid picture. Please use JPG, PNG, WebP or PDF.');
+    }
+  } else {
+    throw new AppError(400, 'VALIDATION_ERROR', 'Please upload a PDF or image (JPG, PNG, WebP).');
+  }
+
+  const id = await new Promise<mongoose.mongo.ObjectId>((resolve, reject) => {
+    const up = clinicalBucket().openUploadStream(finalName, {
+      metadata: { contentType: finalMime },
+    });
+    up.on('error', reject);
+    up.on('finish', () => resolve(up.id as mongoose.mongo.ObjectId));
+    Readable.from(out).pipe(up);
+  });
+
+  return {
+    mediaId: String(id),
+    fileName: finalName,
+    mimeType: finalMime,
+    sizeBytes: out.length,
+  };
+}
+
+export async function streamPrivateDocument(id: string) {
+  if (!/^[a-f0-9]{24}$/.test(id)) return null;
+  const oid = new mongoose.mongo.ObjectId(id);
+  const files = await clinicalBucket().find({ _id: oid }).limit(1).toArray();
+  if (!files.length) return null;
+  const meta = (files[0].metadata ?? {}) as { contentType?: string };
+  return {
+    stream: clinicalBucket().openDownloadStream(oid),
+    length: files[0].length,
+    fileName: files[0].filename || 'document',
+    contentType: meta.contentType || 'application/octet-stream',
+  };
+}
+
+export async function deletePrivateDocument(id: string) {
+  if (!/^[a-f0-9]{24}$/.test(id)) return;
+  try {
+    await clinicalBucket().delete(new mongoose.mongo.ObjectId(id));
+  } catch {
+    /* ignore missing file */
+  }
+}

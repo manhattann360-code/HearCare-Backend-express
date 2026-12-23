@@ -95,13 +95,15 @@ class TextifySms implements SmsProvider {
 }
 
 export const sms: SmsProvider =
-  config.SMS_PROVIDER === 'textify'
-    ? new TextifySms()
-    : config.SMS_PROVIDER === 'africastalking'
-      ? new AfricasTalkingSms()
-      : config.SMS_PROVIDER === 'beem'
-        ? new BeemSms()
-        : new ConsoleSms();
+  config.NODE_ENV === 'test'
+    ? new ConsoleSms()
+    : config.SMS_PROVIDER === 'textify'
+      ? new TextifySms()
+      : config.SMS_PROVIDER === 'africastalking'
+        ? new AfricasTalkingSms()
+        : config.SMS_PROVIDER === 'beem'
+          ? new BeemSms()
+          : new ConsoleSms();
 
 /** Fire-and-forget SMS that never throws into request handlers. */
 export function safeSms(to: string | undefined | null, message: string) {

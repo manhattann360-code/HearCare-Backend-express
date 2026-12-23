@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { Appointment, ScreeningResult, User } from '../models';
-import { optionalUser, requireUser, validate } from '../middleware';
+import { requirePhoneVerified, requireUser, validate } from '../middleware';
 import { reqLang } from '../utils/text';
 import { appointmentDto } from '../services/dto';
 
@@ -148,7 +148,7 @@ const evaluateSchema = z.object({
 type EvaluateBody = z.infer<typeof evaluateSchema>;
 
 // POST /api/v1/screening/evaluate
-screeningRouter.post('/screening/evaluate', optionalUser, validate(evaluateSchema), async (req, res) => {
+screeningRouter.post('/screening/evaluate', requireUser, requirePhoneVerified, validate(evaluateSchema), async (req, res) => {
   const lang = reqLang(req);
   const { answers, redFlags = [], guestId } = req.body as EvaluateBody;
 
@@ -320,7 +320,7 @@ function getGradeLabel(grade: CalibratedGrade, lang: 'en' | 'sw'): string {
 }
 
 // POST /api/v1/screening/audiometry
-screeningRouter.post('/screening/audiometry', optionalUser, validate(audiometryBodySchema), async (req, res) => {
+screeningRouter.post('/screening/audiometry', requireUser, requirePhoneVerified, validate(audiometryBodySchema), async (req, res) => {
   const lang = reqLang(req);
   const body = req.body as AudiometryBody;
   const redFlags = body.redFlags ?? [];

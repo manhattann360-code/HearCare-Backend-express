@@ -4,7 +4,7 @@ import bcrypt from 'bcryptjs';
 import { isValidObjectId, Model } from 'mongoose';
 import { z } from 'zod';
 import {
-  AdminUser, Appointment, Article, Audiologist, Clinic, Region, Service, SpecialistApplication, Topic, User,
+  AdminUser, Appointment, Article, Audiologist, Clinic, HearingAidCheck, HelpRequest, Region, Service, SpecialistApplication, Topic, User,
 } from '../models';
 import { requireAdmin, signAdmin, validate } from '../middleware';
 import { AppError, badRequest, conflict, notFound } from '../utils/errors';
@@ -157,7 +157,7 @@ function crud(c: CrudCfg) {
     res.json({ ok: true });
   });
 }
-declare module './admin' {}
+declare module './admin' { }
 type FilterFn = (req: Request) => Record<string, unknown>;
 interface CrudCfg { filter?: FilterFn }
 
@@ -747,6 +747,7 @@ adminRouter.post('/applications/:id/approve', validate(approveSchema), async (re
   const notes = b.adminNotes !== undefined ? b.adminNotes : app.adminNotes;
 
   const aud = await Audiologist.create({
+    user: app.user ?? null,
     name: app.name,
     title: app.title || 'Audiologist',
     photoUrl: app.photoUrl || null,
@@ -791,8 +792,14 @@ adminRouter.post('/applications/:id/approve', validate(approveSchema), async (re
     safeSms(app.contactPhone, smsText);
   }
 
-  const linkedUser = await User.findOne({ phone: app.contactPhone }, { _id: 1 }).lean();
+  const linkedUser = app.user
+    ? await User.findById(app.user, { _id: 1 }).lean()
+    : await User.findOne({ phone: app.contactPhone }, { _id: 1 }).lean();
   if (linkedUser) {
+    await User.updateOne({ _id: linkedUser._id }, { $set: { role: 'specialist' } }).catch(() => {});
+    if (!aud.user) {
+      await Audiologist.updateOne({ _id: aud._id }, { $set: { user: linkedUser._id } }).catch(() => {});
+    }
     void notifyUser(String(linkedUser._id), {
       type: 'application',
       title: app.submittedLanguage === 'sw' ? 'Maombi yako yameidhinishwa' : 'Specialist application approved',
@@ -802,7 +809,7 @@ adminRouter.post('/applications/:id/approve', validate(approveSchema), async (re
           : `Congratulations ${app.name}! Your profile at ${clinic.name} is live. Open your Specialist Dashboard.`,
       data: { applicationId: app.id, status: 'approved' },
       push: true,
-    }).catch(() => {});
+    }).catch(() => { });
   }
 
   res.json(
@@ -845,7 +852,9 @@ adminRouter.post('/applications/:id/reject', validate(rejectSchema), async (req,
     safeSms(app.contactPhone, smsText);
   }
 
-  const linkedUser = await User.findOne({ phone: app.contactPhone }, { _id: 1 }).lean();
+  const linkedUser = app.user
+    ? await User.findById(app.user, { _id: 1 }).lean()
+    : await User.findOne({ phone: app.contactPhone }, { _id: 1 }).lean();
   if (linkedUser) {
     void notifyUser(String(linkedUser._id), {
       type: 'application',
@@ -859,7 +868,7 @@ adminRouter.post('/applications/:id/reject', validate(rejectSchema), async (req,
           : 'Your specialist application was not approved at this time.',
       data: { applicationId: app.id, status: 'rejected' },
       push: true,
-    }).catch(() => {});
+    }).catch(() => { });
   }
 
   res.json(ok(appToApi(app)));
@@ -870,4 +879,113 @@ adminRouter.delete('/applications/:id', async (req, res) => {
   const resDel = await SpecialistApplication.deleteOne({ _id: req.params.id });
   if (!resDel.deletedCount) throw notFound('Application not found.');
   res.json({ ok: true });
+});
+
+/* ------------------------------ care help requests & hearing-aid alerts ------------------------------ */
+adminRouter.get('/help-requests', async (req, res) => {
+  const q = req.query as Record<string, string>;
+  const filter: Record<string, any> = {};
+  if (q.status && ['open', 'in_progress', 'resolved'].includes(q.status)) filter.status = q.status;
+  if (q.category) filter.category = q.category;
+
+  const { page, limit, skip } = paging(q, 30);
+  const [items, total] = await Promise.all([
+    HelpRequest.find(filter)
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .populate('patient', 'name phone')
+      .populate('clinic', 'name')
+      .populate('audiologist', 'name')
+      .lean(),
+    HelpRequest.countDocuments(filter),
+  ]);
+
+  res.json(
+    ok(
+      items.map((r: any) => ({
+        id: String(r._id),
+        patientName: r.patient?.name || 'Patient',
+        patientPhone: r.patient?.phone || '',
+        clinicName: r.clinic?.name || '',
+        audiologistName: r.audiologist?.name || '',
+        category: r.category,
+        message: r.message ?? '',
+        preferredContact: r.preferredContact ?? 'call',
+        status: r.status,
+        clinicResponse: r.clinicResponse ?? '',
+        respondedAt: r.respondedAt ? new Date(r.respondedAt).toISOString() : null,
+        createdAt: r.createdAt ? new Date(r.createdAt).toISOString() : null,
+      })),
+      { page, limit, total },
+    ),
+  );
+});
+
+adminRouter.patch(
+  '/help-requests/:id',
+  validate(
+    z.object({
+      status: z.enum(['open', 'in_progress', 'resolved']),
+      clinicResponse: z.string().trim().max(500).optional(),
+    }),
+  ),
+  async (req, res) => {
+    if (!isValidObjectId(req.params.id)) throw notFound('Help request not found.');
+    const doc = await HelpRequest.findById(req.params.id);
+    if (!doc) throw notFound('Help request not found.');
+
+    doc.status = req.body.status;
+    if (req.body.clinicResponse !== undefined) doc.clinicResponse = req.body.clinicResponse;
+    doc.respondedAt = new Date();
+    await doc.save();
+
+    if (req.body.clinicResponse?.trim() || req.body.status === 'resolved') {
+      void notifyUser(String(doc.patient), {
+        type: 'help_request',
+        title: 'HearCare Clinic Support',
+        body: req.body.clinicResponse?.trim() || 'Your help request has been updated.',
+        data: { helpRequestId: String(doc._id) },
+        push: true,
+      }).catch(() => { });
+    }
+
+    res.json(ok({ id: String(doc._id), status: doc.status, clinicResponse: doc.clinicResponse }));
+  },
+);
+
+adminRouter.get('/hearing-aid-checks', async (req, res) => {
+  const { page, limit, skip } = paging(req.query, 30);
+  const [items, total] = await Promise.all([
+    HearingAidCheck.find()
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .populate('patient', 'name phone')
+      .populate('clinic', 'name')
+      .populate('audiologist', 'name')
+      .lean(),
+    HearingAidCheck.countDocuments(),
+  ]);
+
+  res.json(
+    ok(
+      items.map((h: any) => ({
+        id: String(h._id),
+        patientName: h.patient?.name || 'Patient',
+        patientPhone: h.patient?.phone || '',
+        clinicName: h.clinic?.name || '',
+        audiologistName: h.audiologist?.name || '',
+        dailyHours: h.dailyHours,
+        comfort: h.comfort,
+        sound: h.sound,
+        problems: h.problems ?? [],
+        otherProblemNote: h.otherProblemNote ?? '',
+        status: h.status,
+        clinicResponse: h.clinicResponse ?? '',
+        createdAt: h.createdAt ? new Date(h.createdAt).toISOString() : null,
+      })),
+      { page, limit, total },
+    ),
+  );
 });

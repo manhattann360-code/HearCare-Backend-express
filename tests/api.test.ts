@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import request from 'supertest';
+import { config } from '../src/config';
 import { connectDb, disconnectDb } from '../src/db';
 import { createApp } from '../src/app';
 import { seedDemo } from '../src/seeds/data';
@@ -15,14 +16,37 @@ const TINY_PNG = Buffer.from(
   'base64',
 );
 
-async function loginPatient(phone: string) {
-  const r1 = await request(app).post('/api/v1/auth/request-otp').send({ phone });
+async function loginPatient(phone: string, role: 'client' | 'specialist' = 'client') {
+  const digits = phone.replace(/\D/g, '');
+  const g = await request(app)
+    .post('/api/v1/auth/google')
+    .send({ idToken: `dev:g-${digits}:u${digits}@example.com:User ${digits}`, role });
+  expect(g.status).toBe(200);
+  const accessToken = g.body.accessToken as string;
+  const refreshToken = g.body.refreshToken as string;
+  const isNewUser = g.body.isNewUser as boolean;
+
+  const r1 = await request(app)
+    .post('/api/v1/auth/phone/request-otp')
+    .set('Authorization', `Bearer ${accessToken}`)
+    .send({ phone });
   expect(r1.status).toBe(200);
   const code = r1.body.devCode as string;
   expect(code).toMatch(/^\d{6}$/);
-  const r2 = await request(app).post('/api/v1/auth/verify-otp').send({ phone, code });
+  const r2 = await request(app)
+    .post('/api/v1/auth/phone/verify-otp')
+    .set('Authorization', `Bearer ${accessToken}`)
+    .send({ phone, code });
   expect(r2.status).toBe(200);
-  return r2.body as { accessToken: string; refreshToken: string; user: any; isNewUser: boolean };
+  return { accessToken, refreshToken, user: r2.body.user, isNewUser };
+}
+
+async function loginAdmin() {
+  const res = await request(app)
+    .post('/api/v1/admin/auth/login')
+    .send({ email: config.ADMIN_EMAIL, password: config.ADMIN_PASSWORD });
+  expect(res.status).toBe(200);
+  return res.body.token as string;
 }
 
 describe('HearCare Backend API', () => {
@@ -249,11 +273,7 @@ describe('HearCare Backend API', () => {
   });
 
   it('allows admin login, media upload, document import, and article publish', async () => {
-    const login = await request(app)
-      .post('/api/v1/admin/auth/login')
-      .send({ email: 'admin@hearcare.local', password: 'ChangeMe123!' });
-    expect(login.status).toBe(200);
-    const token = login.body.token as string;
+    const token = await loginAdmin();
 
     const stats = await request(app).get('/api/v1/admin/stats').set('Authorization', `Bearer ${token}`);
     expect(stats.status).toBe(200);
@@ -305,27 +325,32 @@ describe('HearCare Backend API', () => {
     expect(arusha).toBeTruthy();
     expect(services.length).toBe(2);
 
-    // 1. Validation failures
-    const badPhone = await request(app).post('/api/v1/specialist-applications').send({
-      name: 'Dr. Bad Phone',
+    const sp1 = await loginPatient('0755 111 222', 'specialist');
+    const sp2 = await loginPatient('0766 222 333', 'specialist');
+    const sp3 = await loginPatient('0766 444 555', 'specialist');
+
+    // 1. Validation failure (unauthenticated rejected, bad hours rejected)
+    const unauth = await request(app).post('/api/v1/specialist-applications').send({
+      name: 'Dr. Unauth',
       title: 'ENT Doctor',
-      contactPhone: '123',
       facilityName: 'Arusha ENT Care',
       regionId: arusha!.id,
       serviceIds: [services[0].id],
       weeklyHours: [{ dayOfWeek: 1, start: '09:00', end: '16:00' }],
     });
-    expect(badPhone.status).toBe(400);
+    expect(unauth.status).toBe(401);
 
-    const badHours = await request(app).post('/api/v1/specialist-applications').send({
-      name: 'Dr. Bad Hours',
-      title: 'Audiologist',
-      contactPhone: '0755111222',
-      facilityName: 'Arusha ENT Care',
-      regionId: arusha!.id,
-      serviceIds: [services[0].id],
-      weeklyHours: [{ dayOfWeek: 1, start: '16:00', end: '09:00' }],
-    });
+    const badHours = await request(app)
+      .post('/api/v1/specialist-applications')
+      .set('Authorization', `Bearer ${sp1.accessToken}`)
+      .send({
+        name: 'Dr. Bad Hours',
+        title: 'Audiologist',
+        facilityName: 'Arusha ENT Care',
+        regionId: arusha!.id,
+        serviceIds: [services[0].id],
+        weeklyHours: [{ dayOfWeek: 1, start: '16:00', end: '09:00' }],
+      });
     expect(badHours.status).toBe(400);
 
     // 2. Submit multipart application with photo
@@ -352,6 +377,7 @@ describe('HearCare Backend API', () => {
 
     const submit1 = await request(app)
       .post('/api/v1/specialist-applications')
+      .set('Authorization', `Bearer ${sp1.accessToken}`)
       .field('payload', JSON.stringify(payload))
       .attach('photo', TINY_PNG, 'avatar.png');
     expect(submit1.status).toBe(201);
@@ -360,7 +386,10 @@ describe('HearCare Backend API', () => {
     const appId1 = submit1.body.data.id as string;
 
     // 3. Duplicate pending phone is idempotent (returns the existing application)
-    const dup = await request(app).post('/api/v1/specialist-applications').send(payload);
+    const dup = await request(app)
+      .post('/api/v1/specialist-applications')
+      .set('Authorization', `Bearer ${sp1.accessToken}`)
+      .send(payload);
     expect(dup.status).toBe(200);
     expect(dup.body.data.id).toBe(appId1);
     expect(dup.body.data.alreadySubmitted).toBe(true);
@@ -368,6 +397,7 @@ describe('HearCare Backend API', () => {
     // 4. Submit second & third applications via JSON
     const submit2 = await request(app)
       .post('/api/v1/specialist-applications')
+      .set('Authorization', `Bearer ${sp2.accessToken}`)
       .send({
         ...payload,
         name: 'Dr. Yusuf Kileo',
@@ -380,6 +410,7 @@ describe('HearCare Backend API', () => {
 
     const submit3 = await request(app)
       .post('/api/v1/specialist-applications')
+      .set('Authorization', `Bearer ${sp3.accessToken}`)
       .send({
         ...payload,
         name: 'Dr. Test Reject',
@@ -389,10 +420,7 @@ describe('HearCare Backend API', () => {
     const appId3 = submit3.body.data.id as string;
 
     // 5. Admin login & check stats + list
-    const login = await request(app)
-      .post('/api/v1/admin/auth/login')
-      .send({ email: 'admin@hearcare.local', password: 'ChangeMe123!' });
-    const token = login.body.token as string;
+    const token = await loginAdmin();
 
     const stats = await request(app).get('/api/v1/admin/stats').set('Authorization', `Bearer ${token}`);
     expect(stats.status).toBe(200);
@@ -547,9 +575,11 @@ describe('HearCare Backend API', () => {
     });
 
     // 1. Normal PASS (-10 to 25 dB) saved to authenticated patient's Hearing Passport
+    const otherAuth = await loginPatient('0719887766');
     const normalMinus10 = makeFlatThresholds(-10);
     const passMinus10Res = await request(app)
       .post('/api/v1/screening/audiometry')
+      .set('Authorization', `Bearer ${otherAuth.accessToken}`)
       .send({
         leftThresholds: normalMinus10,
         rightThresholds: normalMinus10,
@@ -558,7 +588,6 @@ describe('HearCare Backend API', () => {
         headphoneProfile: 'in_ear_wired',
         falsePositives: 0,
         profile: { name: 'Normal Lower Bound', age: 25, relation: 'self' },
-        guestId: 'guest-normal-neg10',
       });
     expect(passMinus10Res.status).toBe(200);
     expect(passMinus10Res.body.data.result).toBe('pass');
@@ -592,6 +621,7 @@ describe('HearCare Backend API', () => {
     // 2. Separate per-ear outcomes (Left PASS 15 dB, Right REFER 45 dB) & non-flat 4-freq PTA4
     const asymRes = await request(app)
       .post('/api/v1/screening/audiometry')
+      .set('Authorization', `Bearer ${otherAuth.accessToken}`)
       .send({
         leftThresholds: { '125': 70, '250': 70, '500': 10, '1000': 15, '2000': 20, '4000': 15, '6000': 70, '8000': 70 },
         rightThresholds: { '125': 10, '250': 10, '500': 35, '1000': 45, '2000': 50, '4000': 50, '6000': 10, '8000': 10 },
@@ -600,7 +630,6 @@ describe('HearCare Backend API', () => {
         headphoneProfile: 'bluetooth_earbuds',
         falsePositives: 1,
         profile: { name: 'Guest Check', age: 41, relation: 'self' },
-        guestId: 'guest-test-1',
       });
     expect(asymRes.status).toBe(200);
     expect(asymRes.body.data.result).toBe('refer');
@@ -625,6 +654,7 @@ describe('HearCare Backend API', () => {
       const t = makeFlatThresholds(tc.db);
       const r = await request(app)
         .post('/api/v1/screening/audiometry')
+        .set('Authorization', `Bearer ${otherAuth.accessToken}`)
         .send({
           leftThresholds: t,
           rightThresholds: t,
@@ -633,7 +663,6 @@ describe('HearCare Backend API', () => {
           headphoneProfile: 'in_ear_wired',
           falsePositives: 0,
           profile: { name: `Grade ${tc.db}`, age: 45, relation: 'self' },
-          guestId: `guest-grade-${tc.db}`,
         });
       expect(r.status).toBe(200);
       expect(r.body.data.result).toBe('refer');
@@ -674,15 +703,11 @@ describe('HearCare Backend API', () => {
   });
 
   it('supports specialist portal lifecycle, booking management, schedule/time-off/availability, and ownership', async () => {
-    const adminLogin = await request(app)
-      .post('/api/v1/admin/auth/login')
-      .send({ email: 'admin@hearcare.local', password: 'ChangeMe123!' });
-    expect(adminLogin.status).toBe(200);
-    const adminToken = adminLogin.body.token as string;
+    const adminToken = await loginAdmin();
 
-    const specAuth = await loginPatient('0755222333');
-    const spec2Auth = await loginPatient('0755444555');
-    const patAuth = await loginPatient('0716333444');
+    const specAuth = await loginPatient('0755222333', 'specialist');
+    const spec2Auth = await loginPatient('0755444555', 'specialist');
+    const patAuth = await loginPatient('0716333444', 'client');
 
     const regionsRes = await request(app).get('/api/v1/regions');
     const servicesRes = await request(app).get('/api/v1/services');
@@ -721,7 +746,10 @@ describe('HearCare Backend API', () => {
     };
 
     // 2. Submit application -> pending
-    const apply1 = await request(app).post('/api/v1/specialist-applications').send(appPayload);
+    const apply1 = await request(app)
+      .post('/api/v1/specialist-applications')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`)
+      .send(appPayload);
     expect(apply1.status).toBe(201);
     const appId1 = apply1.body.data.id as string;
 
@@ -752,7 +780,10 @@ describe('HearCare Backend API', () => {
     expect(specNotifs1.body.data.some((n: any) => n.type === 'application')).toBe(true);
 
     // 4. Re-apply and approve -> approved + audiologist + notification
-    const apply2 = await request(app).post('/api/v1/specialist-applications').send(appPayload);
+    const apply2 = await request(app)
+      .post('/api/v1/specialist-applications')
+      .set('Authorization', `Bearer ${specAuth.accessToken}`)
+      .send(appPayload);
     expect(apply2.status).toBe(201);
     const appId2 = apply2.body.data.id as string;
 
@@ -773,6 +804,7 @@ describe('HearCare Backend API', () => {
     // Approve a second specialist to test ownership isolation
     const applyOther = await request(app)
       .post('/api/v1/specialist-applications')
+      .set('Authorization', `Bearer ${spec2Auth.accessToken}`)
       .send({ ...appPayload, name: 'Dr. Other', contactPhone: '0755444555', clinicPhone: '0755444555', facilityName: 'Arusha Ear Clinic' });
     expect(applyOther.status).toBe(201);
     await request(app)
@@ -827,13 +859,15 @@ describe('HearCare Backend API', () => {
     // Ownership guard: second specialist gets 404
     const foreignComplete = await request(app)
       .post(`/api/v1/specialist/appointments/${appt1Id}/complete`)
-      .set('Authorization', `Bearer ${spec2Auth.accessToken}`);
+      .set('Authorization', `Bearer ${spec2Auth.accessToken}`)
+      .send({});
     expect(foreignComplete.status).toBe(404);
 
     // Complete appt1
     const completeRes = await request(app)
       .post(`/api/v1/specialist/appointments/${appt1Id}/complete`)
-      .set('Authorization', `Bearer ${specAuth.accessToken}`);
+      .set('Authorization', `Bearer ${specAuth.accessToken}`)
+      .send({});
     expect(completeRes.status).toBe(200);
     expect(completeRes.body.data.status).toBe('completed');
 

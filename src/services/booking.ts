@@ -15,6 +15,7 @@ interface BookInput {
   startAt: Date;
   bookedFor?: { type: 'self' | 'child' | 'other'; name?: string; ageYears?: number | null };
   note?: string;
+  followUpReason?: string;
   remindersEnabled?: boolean;
   idempotencyKey?: string;
 }
@@ -86,6 +87,7 @@ export async function createAppointment(
         ageYears: input.bookedFor?.ageYears ?? null,
       },
       note: (input.note ?? '').slice(0, 300),
+      followUpReason: (input.followUpReason ?? '').slice(0, 200),
       remindersEnabled: input.remindersEnabled ?? true,
       idempotencyKey: input.idempotencyKey,
       snap: {

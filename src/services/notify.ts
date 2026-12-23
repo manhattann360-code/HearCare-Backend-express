@@ -4,7 +4,17 @@ import { safeSms, sendPush } from './sms';
 export async function notifyUser(
   userId: string,
   n: {
-    type: 'reminder' | 'booking_confirmed' | 'booking_cancelled' | 'article' | 'application';
+    type:
+    | 'reminder'
+    | 'booking_confirmed'
+    | 'booking_cancelled'
+    | 'article'
+    | 'application'
+    | 'missed_appointment'
+    | 'check_in'
+    | 'hearing_aid_alert'
+    | 'help_request'
+    | 'follow_up_outcome';
     title: string;
     body: string;
     data?: object;

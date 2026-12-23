@@ -28,6 +28,12 @@ const schema = z.object({
   /** App-store reviewer login (optional): this phone always accepts this code. */
   REVIEW_PHONE: z.string().default(''),
   REVIEW_OTP: z.string().default(''),
+  /** Google OAuth client IDs for verifying native Google Sign-In ID tokens. */
+  GOOGLE_WEB_CLIENT_ID: z.string().default(''),
+  GOOGLE_ANDROID_CLIENT_ID: z.string().default(''),
+  GOOGLE_IOS_CLIENT_ID: z.string().default(''),
+  /** Dev/test-only mock token support (strictly ignored in production). */
+  ALLOW_DEV_GOOGLE_TOKEN: bool.default('false'),
   MIN_APP_VERSION: z.string().default('1.0.0'),
   MAINTENANCE_MODE: bool.default('false'),
   MAINTENANCE_MESSAGE: z.string().default('We are improving HearCare. Please try again soon.'),

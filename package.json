@@ -4,7 +4,9 @@
   "private": true,
   "description": "HearCare Tanzania — REST API (Express + MongoDB)",
   "main": "dist/server.js",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "dev:memory": "cross-env MONGODB_URI=memory tsx watch src/server.ts",
@@ -22,6 +24,7 @@
     "dotenv": "^16.4.5",
     "express": "^5.0.1",
     "express-rate-limit": "^7.4.1",
+    "google-auth-library": "^11.4.1",
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.2",
     "mammoth": "^1.8.0",

@@ -86,6 +86,19 @@ export function appointmentDto(a: any, lang: Lang = 'en') {
     service: { id: idOf(a.service), name: loc(s.serviceName, lang) },
     bookedFor: { type: a.bookedFor?.type ?? 'self', name: a.bookedFor?.name ?? '', ageYears: a.bookedFor?.ageYears ?? null },
     note: a.note,
+    followUpReason: a.followUpReason ?? '',
+    rescheduledTo: a.rescheduledTo ? String(a.rescheduledTo) : null,
+    followUpOutcome: a.followUpOutcome
+      ? {
+          completedAt: a.followUpOutcome.completedAt?.toISOString?.() ?? null,
+          interventions: a.followUpOutcome.interventions ?? [],
+          otherInterventionNote: a.followUpOutcome.otherInterventionNote ?? '',
+          recommendations: a.followUpOutcome.recommendations ?? '',
+          nextAppointmentDate: a.followUpOutcome.nextAppointmentDate?.toISOString?.() ?? null,
+          nextAppointmentId: a.followUpOutcome.nextAppointmentId ? String(a.followUpOutcome.nextAppointmentId) : null,
+          nextCareReason: a.followUpOutcome.nextCareReason ?? '',
+        }
+      : null,
     remindersEnabled: a.remindersEnabled,
     canCancel: canCancel(a),
     cancelDeadline: new Date(a.startAt.getTime() - CANCEL_WINDOW_HOURS * MS.HOUR).toISOString(),
