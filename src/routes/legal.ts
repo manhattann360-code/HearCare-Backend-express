@@ -3,6 +3,14 @@ import { config } from '../config';
 
 export const legalRouter = Router();
 
+function contactLineHtml(): string {
+  const email = config.SUPPORT_EMAIL.trim() || 'manhattann360@gmail.com';
+  const rawPhone = config.SUPPORT_PHONE.trim();
+  const hasRealPhone = Boolean(rawPhone && rawPhone !== '+255700000000');
+  const emailLink = `<a href="mailto:${email}">${email}</a>`;
+  return hasRealPhone ? `${emailLink} or <strong>${rawPhone}</strong>` : emailLink;
+}
+
 function renderPage(title: string, bodyHtml: string) {
   return `<!DOCTYPE html>
 <html lang="en">
@@ -127,7 +135,7 @@ legalRouter.get('/', (_req, res) => {
         <li>Manage consultation schedules, patient bookings, and follow-up care.</li>
       </ul>
       <h2>Contact &amp; Support</h2>
-      <p>For support or privacy inquiries, contact us at <strong>${config.SUPPORT_PHONE}</strong>.</p>
+      <p>For support or privacy inquiries, contact us at ${contactLineHtml()}.</p>
       `,
     ),
   );
@@ -166,7 +174,7 @@ legalRouter.get('/privacy', (_req, res) => {
       <p>You can permanently delete your HearCare account at any time inside the app via <strong>Profile &rarr; Delete Account</strong>. Deleting your account cancels upcoming appointments, revokes all active sessions, and removes your personal identifiers.</p>
 
       <h2>5. Contact Us</h2>
-      <p>If you have any questions about this Privacy Policy, please contact HearCare support at <strong>${config.SUPPORT_PHONE}</strong>.</p>
+      <p>If you have any questions about this Privacy Policy, please contact HearCare support at ${contactLineHtml()}.</p>
       `,
     ),
   );
@@ -198,7 +206,7 @@ legalRouter.get('/terms', (_req, res) => {
       <p>You agree not to misuse the service, impersonate a healthcare professional, or attempt unauthorized access to other users' records.</p>
 
       <h2>5. Contact</h2>
-      <p>Questions about these Terms may be directed to HearCare support at <strong>${config.SUPPORT_PHONE}</strong>.</p>
+      <p>Questions about these Terms may be directed to HearCare support at ${contactLineHtml()}.</p>
       `,
     ),
   );

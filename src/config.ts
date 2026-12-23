@@ -37,8 +37,9 @@ const schema = z.object({
   MIN_APP_VERSION: z.string().default('1.0.0'),
   MAINTENANCE_MODE: bool.default('false'),
   MAINTENANCE_MESSAGE: z.string().default('We are improving HearCare. Please try again soon.'),
-  SUPPORT_PHONE: z.string().default('+255700000000'),
-  SUPPORT_WHATSAPP: z.string().default('+255700000000'),
+  SUPPORT_EMAIL: z.string().default('manhattann360@gmail.com'),
+  SUPPORT_PHONE: z.string().default(''),
+  SUPPORT_WHATSAPP: z.string().default(''),
   RUN_JOBS: bool.default('true'),
   SEED_DEMO: bool.default('false'),
 });
