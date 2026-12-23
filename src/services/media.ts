@@ -121,3 +121,28 @@ export async function deletePrivateDocument(id: string) {
     /* ignore missing file */
   }
 }
+
+const MAX_AI_DOC_BYTES = 10 * 1024 * 1024;
+
+export async function readPrivateDocumentBuffer(id: string): Promise<{
+  buffer: Buffer;
+  contentType: string;
+  fileName: string;
+} | null> {
+  const found = await streamPrivateDocument(id);
+  if (!found) return null;
+  if (found.length > MAX_AI_DOC_BYTES) {
+    throw new AppError(400, 'FILE_TOO_LARGE', 'This file is too large for AI analysis (max 10 MB).');
+  }
+  const chunks: Buffer[] = [];
+  await new Promise<void>((resolve, reject) => {
+    found.stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+    found.stream.on('error', reject);
+    found.stream.on('end', () => resolve());
+  });
+  return {
+    buffer: Buffer.concat(chunks),
+    contentType: found.contentType,
+    fileName: found.fileName,
+  };
+}

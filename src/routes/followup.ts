@@ -1,8 +1,10 @@
 import { Router } from 'express';
 import multer from 'multer';
 import { isValidObjectId } from 'mongoose';
+import rateLimit from 'express-rate-limit';
 import pdfParse from 'pdf-parse';
 import { z } from 'zod';
+import { config } from '../config';
 import {
   Appointment,
   Audiologist,
@@ -19,13 +21,22 @@ import { reqLang } from '../utils/text';
 import { appointmentDto } from '../services/dto';
 import {
   deletePrivateDocument,
+  readPrivateDocumentBuffer,
   savePrivateDocument,
   streamPrivateDocument,
 } from '../services/media';
 import { notifyUser } from '../services/notify';
+import { checkAndConsumeAiQuota, generateClinicalRecordExplanation } from '../services/ai';
 
 export const followupRouter = Router();
 followupRouter.use(requireUser);
+
+const aiRecordLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  limit: config.NODE_ENV === 'test' ? 1000 : 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 
 const ok = (data: unknown) => ({ data });
 
@@ -153,6 +164,7 @@ export function serializeClinicalRecord(doc: any) {
           downloadPath: `/me/clinical-records/${String(doc._id)}/file`,
         }
       : null,
+    aiSummary: doc.aiExtraction ?? null,
     createdAt: doc.createdAt ? new Date(doc.createdAt).toISOString() : new Date().toISOString(),
   };
 }
@@ -581,4 +593,32 @@ followupRouter.get('/me/clinical-records/:id/file', async (req, res) => {
   res.setHeader('Content-Disposition', `inline; filename="${found.fileName}"`);
   res.setHeader('Cache-Control', 'private, max-age=300');
   found.stream.pipe(res);
+});
+
+// POST /api/v1/me/clinical-records/:id/explain - On-demand Gemini multimodal report explanation
+followupRouter.post('/me/clinical-records/:id/explain', aiRecordLimiter, async (req, res) => {
+  if (!isValidObjectId(req.params.id)) throw notFound('Clinical record not found.');
+  const lang = reqLang(req);
+  const doc = await ClinicalRecord.findOne({ _id: req.params.id, patient: req.userId });
+  if (!doc) throw notFound('Clinical record not found.');
+
+  const existing = (doc.aiExtraction as Record<string, any> | null)?.[lang];
+  if (existing) {
+    return res.json({ data: existing, cached: true });
+  }
+
+  await checkAndConsumeAiQuota(req.userId!);
+
+  let fileData: { buffer: Buffer; contentType: string; fileName: string } | null = null;
+  if (doc.file?.mediaId) {
+    fileData = await readPrivateDocumentBuffer(doc.file.mediaId);
+  }
+
+  const explanation = await generateClinicalRecordExplanation(doc.toObject(), fileData, lang);
+  const nextExtraction = { ...((doc.aiExtraction as Record<string, any>) ?? {}), [lang]: explanation };
+  doc.aiExtraction = nextExtraction;
+  doc.markModified('aiExtraction');
+  await doc.save();
+
+  res.json({ data: explanation, cached: false });
 });

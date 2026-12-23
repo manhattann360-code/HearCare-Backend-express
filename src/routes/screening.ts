@@ -1,11 +1,23 @@
 import { Router } from 'express';
+import { isValidObjectId } from 'mongoose';
+import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
+import { config } from '../config';
 import { Appointment, ScreeningResult, User } from '../models';
 import { requirePhoneVerified, requireUser, validate } from '../middleware';
+import { notFound } from '../utils/errors';
 import { reqLang } from '../utils/text';
 import { appointmentDto } from '../services/dto';
+import { checkAndConsumeAiQuota, generateScreeningExplanation } from '../services/ai';
 
 export const screeningRouter = Router();
+
+const aiLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  limit: config.NODE_ENV === 'test' ? 1000 : 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 
 const SCREENING_QUESTIONS = [
   {
@@ -521,6 +533,7 @@ screeningRouter.get('/me/passport', requireUser, async (req, res) => {
     recommendations: s.recommendations ?? [],
     profile: s.profile ?? null,
     audiometry: s.audiometry ?? null,
+    aiSummary: s.aiSummary ?? null,
   });
 
   res.json({
@@ -538,4 +551,27 @@ screeningRouter.get('/me/passport', requireUser, async (req, res) => {
       }[lang],
     },
   });
+});
+
+// POST /api/v1/screening/:id/explain - On-demand Gemini plain-language explanation (cached per language)
+screeningRouter.post('/screening/:id/explain', requireUser, aiLimiter, async (req, res) => {
+  if (!isValidObjectId(req.params.id)) throw notFound('Screening result not found.');
+  const lang = reqLang(req);
+  const doc = await ScreeningResult.findOne({ _id: req.params.id, user: req.userId });
+  if (!doc) throw notFound('Screening result not found.');
+
+  const existing = (doc.aiSummary as Record<string, any> | null)?.[lang];
+  if (existing) {
+    return res.json({ data: existing, cached: true });
+  }
+
+  await checkAndConsumeAiQuota(req.userId!);
+  const explanation = await generateScreeningExplanation(doc.toObject(), lang);
+
+  const nextSummary = { ...((doc.aiSummary as Record<string, any>) ?? {}), [lang]: explanation };
+  doc.aiSummary = nextSummary;
+  doc.markModified('aiSummary');
+  await doc.save();
+
+  res.json({ data: explanation, cached: false });
 });
