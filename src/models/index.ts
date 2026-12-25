@@ -500,6 +500,8 @@ export const HelpRequest = model('HelpRequest', helpRequestSchema);
 const clinicalRecordSchema = new Schema(
   {
     patient: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    clinic: { type: Schema.Types.ObjectId, ref: 'Clinic', default: null, index: true },
+    audiologist: { type: Schema.Types.ObjectId, ref: 'Audiologist', default: null },
     source: { type: String, enum: ['patient_upload', 'clinic_outcome'], default: 'patient_upload' },
     category: {
       type: String,
@@ -538,6 +540,7 @@ const clinicalRecordSchema = new Schema(
   opts,
 );
 clinicalRecordSchema.index({ patient: 1, visitDate: -1 });
+clinicalRecordSchema.index({ clinic: 1, nextFollowUpDate: 1 });
 clinicalRecordSchema.index({ remindersEnabled: 1, nextFollowUpDate: 1 });
 export const ClinicalRecord = model('ClinicalRecord', clinicalRecordSchema);
 

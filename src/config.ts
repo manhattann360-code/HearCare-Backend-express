@@ -36,7 +36,7 @@ const schema = z.object({
   ALLOW_DEV_GOOGLE_TOKEN: bool.default('false'),
   /** Google Gemini API configuration for plain-language AI result explanations. */
   GEMINI_API_KEY: z.string().default(''),
-  GEMINI_MODEL: z.string().default('gemini-2.5-flash'),
+  GEMINI_MODEL: z.string().default('gemini-3.5-flash-lite'),
   AI_DAILY_LIMIT: z.coerce.number().int().min(1).max(200).default(10),
   MIN_APP_VERSION: z.string().default('1.0.0'),
   MAINTENANCE_MODE: bool.default('false'),

@@ -39,12 +39,63 @@ type TestGenerator = (input: {
   hasFile: boolean;
 }) => Promise<RawAiOutput>;
 
+export interface ExtractedClinicalFields {
+  title: string;
+  category: 'audiogram' | 'ent_report' | 'hearing_aid' | 'follow_up_plan' | 'other';
+  clinicName: string;
+  specialistName: string;
+  visitDate: string | null;
+  nextFollowUpDate: string | null;
+  nextFollowUpReason: string;
+  findingsNotes: string;
+  managementPlan: string;
+}
+
+const isoDateOrNull = z
+  .string()
+  .trim()
+  .nullable()
+  .optional()
+  .transform((v) => (v && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : null));
+
+const extractAndExplainOutputSchema = z.object({
+  extracted: z.object({
+    title: z.string().trim().max(140).optional().default(''),
+    category: z
+      .enum(['audiogram', 'ent_report', 'hearing_aid', 'follow_up_plan', 'other'])
+      .optional()
+      .default('audiogram'),
+    clinicName: z.string().trim().max(140).optional().default(''),
+    specialistName: z.string().trim().max(140).optional().default(''),
+    visitDate: isoDateOrNull,
+    nextFollowUpDate: isoDateOrNull,
+    nextFollowUpReason: z.string().trim().max(200).optional().default(''),
+    findingsNotes: z.string().trim().max(1500).optional().default(''),
+    managementPlan: z.string().trim().max(1500).optional().default(''),
+  }),
+  explanation: aiOutputSchema,
+});
+
+type RawExtractAndExplain = z.infer<typeof extractAndExplainOutputSchema>;
+
+type TestDocumentExtractor = (input: {
+  lang: AiLang;
+  fileName: string;
+  contentType: string;
+}) => Promise<RawExtractAndExplain>;
+
 let testGeneratorOverride: TestGenerator | null = null;
+let testDocExtractorOverride: TestDocumentExtractor | null = null;
 
 /** Test-only hook for deterministic Vitest assertions without calling live Gemini APIs. */
 export function setAiGeneratorForTests(fn: TestGenerator | null) {
   if (!isTest) return;
   testGeneratorOverride = fn;
+}
+
+export function setAiDocumentExtractorForTests(fn: TestDocumentExtractor | null) {
+  if (!isTest) return;
+  testDocExtractorOverride = fn;
 }
 
 const DISCLAIMERS: Record<AiLang, string> = {
@@ -289,4 +340,166 @@ export async function generateClinicalRecordExplanation(
     prompt,
     file: file ? { buffer: file.buffer, contentType: file.contentType } : null,
   });
+}
+
+const EXTRACT_AND_EXPLAIN_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    extracted: {
+      type: Type.OBJECT,
+      properties: {
+        title: {
+          type: Type.STRING,
+          description: 'Concise descriptive report title, e.g. "Pure-Tone Audiometry & Tympanometry".',
+        },
+        category: {
+          type: Type.STRING,
+          enum: ['audiogram', 'ent_report', 'hearing_aid', 'follow_up_plan', 'other'],
+        },
+        clinicName: {
+          type: Type.STRING,
+          description: 'Hospital, health center, or clinic name printed on the report, or empty string if absent.',
+        },
+        specialistName: {
+          type: Type.STRING,
+          description: 'Audiologist or ENT doctor name printed on the report, or empty string if absent.',
+        },
+        visitDate: {
+          type: Type.STRING,
+          nullable: true,
+          description: 'Date of the test/visit in YYYY-MM-DD format, or null if not clearly shown.',
+        },
+        nextFollowUpDate: {
+          type: Type.STRING,
+          nullable: true,
+          description: 'Next follow-up/review appointment date in YYYY-MM-DD format if mentioned, otherwise null.',
+        },
+        nextFollowUpReason: {
+          type: Type.STRING,
+          description: 'Reason for the next follow-up visit if mentioned, otherwise empty string.',
+        },
+        findingsNotes: {
+          type: Type.STRING,
+          description: 'Concise clinical summary of test findings (e.g. PTA thresholds, tympanometry type, ear exam results) without patient name/phone.',
+        },
+        managementPlan: {
+          type: Type.STRING,
+          description: 'Recommendations, management plan, or next steps written on the report, or empty string if absent.',
+        },
+      },
+      required: [
+        'title',
+        'category',
+        'clinicName',
+        'specialistName',
+        'visitDate',
+        'nextFollowUpDate',
+        'nextFollowUpReason',
+        'findingsNotes',
+        'managementPlan',
+      ],
+    },
+    explanation: RESPONSE_SCHEMA,
+  },
+  required: ['extracted', 'explanation'],
+};
+
+/**
+ * Single-call multimodal Gemini extraction + plain-language explanation for an uploaded
+ * clinic report / PTA audiogram / tympanometry PDF or photo.
+ */
+export async function extractAndExplainClinicalDocument(
+  file: { buffer: Buffer; contentType: string; fileName: string },
+  lang: AiLang,
+): Promise<{ extracted: ExtractedClinicalFields; explanation: AiExplanation }> {
+  let raw: RawExtractAndExplain;
+  let modelUsed = config.GEMINI_MODEL;
+
+  if (isTest && testDocExtractorOverride) {
+    raw = extractAndExplainOutputSchema.parse(
+      await testDocExtractorOverride({
+        lang,
+        fileName: file.fileName,
+        contentType: file.contentType,
+      }),
+    );
+    modelUsed = 'test-mock';
+  } else {
+    const apiKey = config.GEMINI_API_KEY.trim();
+    if (!apiKey) {
+      throw new AppError(
+        503,
+        'AI_NOT_CONFIGURED',
+        'AI explanations are temporarily unavailable. Please try again later.',
+      );
+    }
+
+    const ai = new GoogleGenAI({ apiKey });
+    const prompt = [
+      'Analyze this uploaded hearing/ENT clinic document (PDF or photo — such as a Pure-Tone Audiometry (PTA) chart, Tympanometry report, ENT clinic note, or hearing-aid report).',
+      '1) In `extracted`, accurately extract:',
+      '   - title: short clear title describing the test/report',
+      '   - category: one of audiogram, ent_report, hearing_aid, follow_up_plan, other',
+      '   - clinicName: hospital, clinic, or health center name (empty string if not visible)',
+      '   - specialistName: audiologist or ENT doctor name (empty string if not visible)',
+      '   - visitDate: test/report date in YYYY-MM-DD (null if not visible)',
+      '   - nextFollowUpDate: recommended next visit/review date in YYYY-MM-DD (null if not mentioned)',
+      '   - nextFollowUpReason: reason for follow-up if mentioned (empty string otherwise)',
+      '   - findingsNotes: clear clinical summary of the hearing test results (left/right ear PTA, tympanometry types, exam notes) — do NOT include patient name/phone/ID.',
+      '   - managementPlan: any management/care plan or advice written on the report (empty string if none).',
+      '2) In `explanation`, provide a warm, jargon-free plain-language summary for the patient.',
+      'Never invent dates, clinic names, or doctor names that are not present in the document.',
+    ].join('\n');
+
+    try {
+      const response = await ai.models.generateContent({
+        model: config.GEMINI_MODEL,
+        contents: [
+          {
+            inlineData: {
+              mimeType: file.contentType,
+              data: file.buffer.toString('base64'),
+            },
+          },
+          prompt,
+        ],
+        config: {
+          systemInstruction: systemInstruction(lang),
+          temperature: 0.2,
+          responseMimeType: 'application/json',
+          responseSchema: EXTRACT_AND_EXPLAIN_SCHEMA,
+        },
+      });
+
+      const text = response.text?.trim();
+      if (!text) throw new Error('Empty response from Gemini');
+      raw = extractAndExplainOutputSchema.parse(JSON.parse(text));
+    } catch (err: any) {
+      if (err instanceof AppError) throw err;
+      logger.error({ err: err?.message ?? err }, 'Gemini document extraction failed');
+      throw new AppError(
+        502,
+        'AI_UNAVAILABLE',
+        'We could not analyze this document right now.',
+      );
+    }
+  }
+
+  const explanation: AiExplanation = {
+    language: lang,
+    headline: raw.explanation.headline,
+    whatItMeans: raw.explanation.whatItMeans,
+    keyPoints: raw.explanation.keyPoints,
+    questionsForDoctor: raw.explanation.questionsForDoctor,
+    nextSteps: raw.explanation.nextSteps,
+    urgentWarning:
+      raw.explanation.urgentWarning && raw.explanation.urgentWarning.trim()
+        ? raw.explanation.urgentWarning.trim()
+        : null,
+    disclaimer: DISCLAIMERS[lang],
+    generatedAt: new Date().toISOString(),
+    model: modelUsed,
+  };
+
+  return { extracted: raw.extracted, explanation };
 }

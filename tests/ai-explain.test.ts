@@ -4,7 +4,7 @@ import { connectDb, disconnectDb } from '../src/db';
 import { createApp } from '../src/app';
 import { seedDemo } from '../src/seeds/data';
 import { User } from '../src/models';
-import { setAiGeneratorForTests } from '../src/services/ai';
+import { setAiDocumentExtractorForTests, setAiGeneratorForTests } from '../src/services/ai';
 
 const app = createApp();
 
@@ -47,6 +47,7 @@ describe('Gemini AI Plain-Language Result & Report Explainer', () => {
 
   afterEach(() => {
     setAiGeneratorForTests(null);
+    setAiDocumentExtractorForTests(null);
   });
 
   afterAll(async () => {
@@ -137,6 +138,7 @@ describe('Gemini AI Plain-Language Result & Report Explainer', () => {
     const upload = await request(app)
       .post('/api/v1/me/clinical-records')
       .set('Authorization', `Bearer ${user1.token}`)
+      .field('autoExtract', 'false')
       .field('category', 'audiogram')
       .field('title', 'Muhimbili Audiogram')
       .field('visitDate', '2026-12-01')
@@ -178,5 +180,58 @@ describe('Gemini AI Plain-Language Result & Report Explainer', () => {
       .send({});
     expect(quotaBlocked.status).toBe(429);
     expect(quotaBlocked.body.error.code).toBe('AI_QUOTA_EXCEEDED');
+  });
+
+  it('auto-extracts clinic, specialist, dates, findings, plan, and plain-language summary on 1-tap file-only upload', async () => {
+    await User.updateOne({ _id: user2.userId }, { $set: { aiExplainCount: 0 } });
+
+    setAiDocumentExtractorForTests(async ({ lang }) => ({
+      extracted: {
+        title: 'Pure-Tone Audiometry & Tympanometry',
+        category: 'audiogram',
+        clinicName: 'Muhimbili National Hospital ENT',
+        specialistName: 'Dr. Asha Mushi',
+        visitDate: '2026-12-10',
+        nextFollowUpDate: '2027-03-10',
+        nextFollowUpReason: 'Repeat PTA check',
+        findingsNotes: 'Bilateral mild high-frequency hearing loss; Type A tympanograms.',
+        managementPlan: 'Noise protection and 3-month audiology review.',
+      },
+      explanation: {
+        headline: lang === 'sw' ? 'Muhtasari wa kipimo chako.' : 'Your PTA shows mild high-frequency hearing changes.',
+        whatItMeans: 'Your middle ear pressure is normal, with mild changes on higher-pitched sounds.',
+        keyPoints: ['Normal middle ear (Type A)', 'Mild high-frequency drop'],
+        questionsForDoctor: ['Do I need ear protection at work?', 'When should I repeat the test?'],
+        nextSteps: 'Return in March 2027 for your follow-up audiometry.',
+        urgentWarning: null,
+      },
+    }));
+
+    // Upload file ONLY — zero manual text fields supplied!
+    const upload = await request(app)
+      .post('/api/v1/me/clinical-records')
+      .set('Authorization', `Bearer ${user2.token}`)
+      .attach('file', TINY_PNG, 'pta_tymp_result.png');
+    expect(upload.status).toBe(201);
+    expect(upload.body.aiExtracted).toBe(true);
+    expect(upload.body.data.title).toBe('Pure-Tone Audiometry & Tympanometry');
+    expect(upload.body.data.clinicName).toBe('Muhimbili National Hospital ENT');
+    expect(upload.body.data.specialistName).toBe('Dr. Asha Mushi');
+    expect(upload.body.data.findingsNotes).toContain('Type A tympanograms');
+    expect(upload.body.data.managementPlan).toContain('3-month audiology review');
+    expect(upload.body.data.nextFollowUpReason).toBe('Repeat PTA check');
+    expect(upload.body.data.aiSummary?.en?.headline).toContain('mild high-frequency');
+
+    // Fallback when AI is unavailable: still saves cleanly with smart defaults
+    setAiDocumentExtractorForTests(async () => {
+      throw new Error('Simulated Gemini outage');
+    });
+    const fallbackUpload = await request(app)
+      .post('/api/v1/me/clinical-records')
+      .set('Authorization', `Bearer ${user2.token}`)
+      .attach('file', TINY_PNG, 'clinic_scan_dec.png');
+    expect(fallbackUpload.status).toBe(201);
+    expect(fallbackUpload.body.aiExtracted).toBe(false);
+    expect(fallbackUpload.body.data.title).toBe('clinic scan dec');
   });
 });

@@ -90,18 +90,40 @@ adminRouter.delete('/admins/:id', async (req, res) => {
 
 adminRouter.get('/stats', async (_req, res) => {
   const now = new Date();
-  const [audiologists, verifiedAudiologists, clinics, articlesPublished, articlesDraft, upcomingAppointments, patients, pendingApplications] =
-    await Promise.all([
-      Audiologist.countDocuments(),
-      Audiologist.countDocuments({ verifiedAt: { $ne: null }, isActive: true }),
-      Clinic.countDocuments(),
-      Article.countDocuments({ status: 'published' }),
-      Article.countDocuments({ status: 'draft' }),
-      Appointment.countDocuments({ status: 'confirmed', startAt: { $gte: now } }),
-      User.countDocuments({ deletedAt: null }),
-      SpecialistApplication.countDocuments({ status: 'pending' }),
-    ]);
-  res.json(ok({ audiologists, verifiedAudiologists, clinics, articlesPublished, articlesDraft, upcomingAppointments, patients, pendingApplications }));
+  const [
+    audiologists,
+    verifiedAudiologists,
+    clinics,
+    articlesPublished,
+    articlesDraft,
+    upcomingAppointments,
+    patients,
+    pendingApplications,
+    openHearingAidChecks,
+  ] = await Promise.all([
+    Audiologist.countDocuments(),
+    Audiologist.countDocuments({ verifiedAt: { $ne: null }, isActive: true }),
+    Clinic.countDocuments(),
+    Article.countDocuments({ status: 'published' }),
+    Article.countDocuments({ status: 'draft' }),
+    Appointment.countDocuments({ status: 'confirmed', startAt: { $gte: now } }),
+    User.countDocuments({ deletedAt: null }),
+    SpecialistApplication.countDocuments({ status: 'pending' }),
+    HearingAidCheck.countDocuments({ status: 'submitted' }),
+  ]);
+  res.json(
+    ok({
+      audiologists,
+      verifiedAudiologists,
+      clinics,
+      articlesPublished,
+      articlesDraft,
+      upcomingAppointments,
+      patients,
+      pendingApplications,
+      openHearingAidChecks,
+    }),
+  );
 });
 
 /* ------------------------------ generic crud helper ------------------------------ */
@@ -519,7 +541,7 @@ adminRouter.get('/patients', async (req, res) => {
   res.json(
     ok(
       items.map((u: any) => ({
-        id: id(u), name: u.name, phone: u.phone, regionName: u.region?.name ?? '',
+        id: id(u), name: u.name ?? '', phone: u.phone ?? '', regionName: u.region?.name ?? '',
         createdAt: u.createdAt, appointmentCount: map.get(id(u)) ?? 0,
       })),
       { page, limit, total },
@@ -955,9 +977,15 @@ adminRouter.patch(
 );
 
 adminRouter.get('/hearing-aid-checks', async (req, res) => {
-  const { page, limit, skip } = paging(req.query, 30);
+  const q = req.query as Record<string, string>;
+  const filter: Record<string, any> = {};
+  if (q.status && ['submitted', 'reviewed', 'resolved'].includes(q.status)) {
+    filter.status = q.status;
+  }
+
+  const { page, limit, skip } = paging(q, 30);
   const [items, total] = await Promise.all([
-    HearingAidCheck.find()
+    HearingAidCheck.find(filter)
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit)
@@ -965,7 +993,7 @@ adminRouter.get('/hearing-aid-checks', async (req, res) => {
       .populate('clinic', 'name')
       .populate('audiologist', 'name')
       .lean(),
-    HearingAidCheck.countDocuments(),
+    HearingAidCheck.countDocuments(filter),
   ]);
 
   res.json(
@@ -983,6 +1011,7 @@ adminRouter.get('/hearing-aid-checks', async (req, res) => {
         otherProblemNote: h.otherProblemNote ?? '',
         status: h.status,
         clinicResponse: h.clinicResponse ?? '',
+        respondedAt: h.respondedAt ? new Date(h.respondedAt).toISOString() : null,
         createdAt: h.createdAt ? new Date(h.createdAt).toISOString() : null,
       })),
       { page, limit, total },

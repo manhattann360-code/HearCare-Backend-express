@@ -26,7 +26,11 @@ import {
   streamPrivateDocument,
 } from '../services/media';
 import { notifyUser } from '../services/notify';
-import { checkAndConsumeAiQuota, generateClinicalRecordExplanation } from '../services/ai';
+import {
+  checkAndConsumeAiQuota,
+  extractAndExplainClinicalDocument,
+  generateClinicalRecordExplanation,
+} from '../services/ai';
 
 export const followupRouter = Router();
 followupRouter.use(requireUser);
@@ -56,7 +60,83 @@ async function findSpecialistUserId(audiologistId: unknown): Promise<string | nu
   return spUser ? String(spUser._id) : null;
 }
 
-/** Helper: resolve the patient's most relevant audiologist & clinic (upcoming appointment first, then most recent past appointment). */
+/** Helper: find all User accounts of verified specialists belonging to a clinic (or a specific audiologist). */
+async function findClinicSpecialistUserIds(clinicId: unknown, audiologistId?: unknown): Promise<string[]> {
+  const ids = new Set<string>();
+  const phones = new Set<string>();
+
+  if (clinicId && isValidObjectId(String(clinicId))) {
+    const auds = await Audiologist.find(
+      { clinic: clinicId, verifiedAt: { $ne: null }, isActive: true },
+      { contactPhone: 1 },
+    ).lean();
+    for (const a of auds) {
+      if (a.contactPhone) phones.add(a.contactPhone);
+    }
+  }
+  if (audiologistId && isValidObjectId(String(audiologistId))) {
+    const aud = await Audiologist.findById(audiologistId, { contactPhone: 1 }).lean();
+    if (aud?.contactPhone) phones.add(aud.contactPhone);
+  }
+  if (!phones.size) return [];
+
+  const users = await User.find({ phone: { $in: [...phones] }, deletedAt: null }, { _id: 1 }).lean();
+  for (const u of users) ids.add(String(u._id));
+  return [...ids];
+}
+
+/** Helper: normalize a clinic name and match it against registered Clinic documents. */
+function normalizeClinicName(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\b(clinic|hospital|centre|center|ent|audiology|hearing|medical|health|dispensary|polyclinic|tanzania|ltd|limited)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function matchRegisteredClinic(clinicName: string | null | undefined) {
+  const cleaned = clinicName?.trim();
+  if (!cleaned || cleaned.length < 2) return null;
+
+  // Only match clinics that have at least one active, verified specialist on the platform
+  const activeClinicIds = await Audiologist.distinct('clinic', {
+    isActive: true,
+    verifiedAt: { $ne: null },
+    clinic: { $ne: null },
+  });
+  if (!activeClinicIds.length) return null;
+
+  const clinics = await Clinic.find({ _id: { $in: activeClinicIds } }, { name: 1 }).lean();
+  const lower = cleaned.toLowerCase();
+
+  // 1. Exact case-insensitive match
+  const exact = clinics.find((c) => c.name.trim().toLowerCase() === lower);
+  if (exact) return exact;
+
+  // 2. Direct substring containment (at least 4 chars)
+  if (lower.length >= 4) {
+    const directSub = clinics.find((c) => {
+      const cn = c.name.trim().toLowerCase();
+      return cn.length >= 4 && (cn.includes(lower) || lower.includes(cn));
+    });
+    if (directSub) return directSub;
+  }
+
+  // 3. Normalized core-name match
+  const normTarget = normalizeClinicName(cleaned);
+  if (normTarget.length >= 3) {
+    const normMatch = clinics.find((c) => {
+      const cn = normalizeClinicName(c.name);
+      return cn.length >= 3 && (cn === normTarget || cn.includes(normTarget) || normTarget.includes(cn));
+    });
+    if (normMatch) return normMatch;
+  }
+
+  return null;
+}
+
+/** Helper: resolve the patient's most relevant audiologist & clinic (upcoming appointment -> linked clinical record -> latest past appointment). */
 async function resolveCareTeam(patientId: string, appointmentId?: string) {
   if (appointmentId && isValidObjectId(appointmentId)) {
     const appt = await Appointment.findOne({ _id: appointmentId, patient: patientId }).lean();
@@ -81,6 +161,19 @@ async function resolveCareTeam(patientId: string, appointmentId?: string) {
       appointmentId: nextAppt._id,
       audiologistId: nextAppt.audiologist,
       clinicId: nextAppt.clinic,
+    };
+  }
+  const linkedRecord = await ClinicalRecord.findOne({
+    patient: patientId,
+    clinic: { $ne: null },
+  })
+    .sort({ visitDate: -1, createdAt: -1 })
+    .lean();
+  if (linkedRecord?.clinic) {
+    return {
+      appointmentId: null,
+      audiologistId: linkedRecord.audiologist ?? null,
+      clinicId: linkedRecord.clinic,
     };
   }
   const lastAppt = await Appointment.findOne({ patient: patientId }).sort({ startAt: -1 }).lean();
@@ -112,7 +205,10 @@ function serializeCheckIn(doc: any) {
 function serializeHearingAidCheck(doc: any) {
   return {
     id: String(doc._id),
-    audiologistId: doc.audiologist ? String(doc.audiologist) : null,
+    clinicId: doc.clinic ? String(doc.clinic._id ?? doc.clinic) : null,
+    clinicName: doc.clinic?.name ?? '',
+    audiologistId: doc.audiologist ? String(doc.audiologist._id ?? doc.audiologist) : null,
+    audiologistName: doc.audiologist?.name ?? '',
     dailyHours: doc.dailyHours,
     comfort: doc.comfort,
     sound: doc.sound,
@@ -143,12 +239,16 @@ function serializeHelpRequest(doc: any) {
 }
 
 export function serializeClinicalRecord(doc: any) {
+  const clinicObj = doc.clinic && typeof doc.clinic === 'object' ? doc.clinic : null;
+  const clinicId = clinicObj?._id ? String(clinicObj._id) : doc.clinic ? String(doc.clinic) : null;
   return {
     id: String(doc._id),
+    clinicId,
+    clinicMatched: Boolean(clinicId),
     source: doc.source ?? 'patient_upload',
     category: doc.category ?? 'audiogram',
     title: doc.title,
-    clinicName: doc.clinicName ?? '',
+    clinicName: clinicObj?.name || doc.clinicName || '',
     specialistName: doc.specialistName ?? '',
     visitDate: doc.visitDate ? new Date(doc.visitDate).toISOString() : null,
     nextFollowUpDate: doc.nextFollowUpDate ? new Date(doc.nextFollowUpDate).toISOString() : null,
@@ -323,7 +423,51 @@ followupRouter.get('/me/check-ins', async (req, res) => {
 });
 
 /* ------------------------------ 4. HEARING-AID CHECK ------------------------------ */
+// GET /api/v1/me/care-clinic (Auto-detected primary registered clinic & specialists for this patient)
+followupRouter.get('/me/care-clinic', async (req, res) => {
+  const careTeam = await resolveCareTeam(req.userId!);
+  if (!careTeam.clinicId) {
+    return res.json(ok(null));
+  }
+  const [clinic, auds] = await Promise.all([
+    Clinic.findById(careTeam.clinicId).populate('region', 'name').lean(),
+    Audiologist.find(
+      { clinic: careTeam.clinicId, isActive: true, verifiedAt: { $ne: null } },
+      { name: 1, title: 1 },
+    )
+      .sort({ name: 1 })
+      .lean(),
+  ]);
+  if (!clinic || !auds.length) return res.json(ok(null));
+
+  const specialists = auds.map((a: any) => ({
+    id: String(a._id),
+    name: a.name,
+    title: a.title || 'Audiologist',
+  }));
+  const preferredSpec =
+    (careTeam.audiologistId
+      ? specialists.find((s) => s.id === String(careTeam.audiologistId))
+      : null) ?? specialists[0];
+
+  res.json(
+    ok({
+      id: String(clinic._id),
+      name: clinic.name,
+      regionName: (clinic.region as any)?.name ?? '',
+      district: clinic.district ?? '',
+      addressLine: clinic.addressLine ?? '',
+      phone: clinic.phone ?? '',
+      whatsapp: clinic.whatsapp ?? '',
+      specialists,
+      selectedSpecialist: preferredSpec ?? null,
+    }),
+  );
+});
+
 const hearingAidCheckSchema = z.object({
+  clinicId: z.string().trim().optional(),
+  audiologistId: z.string().trim().optional(),
   dailyHours: z.coerce.number().min(0).max(24),
   comfort: z.enum(['comfortable', 'some_discomfort', 'very_uncomfortable']),
   sound: z.enum(['clear', 'too_loud', 'too_soft', 'distorted', 'uncomfortable']),
@@ -348,13 +492,48 @@ followupRouter.post('/me/hearing-aid-checks', validate(hearingAidCheckSchema), a
   const b = req.body as z.infer<typeof hearingAidCheckSchema>;
   const careTeam = await resolveCareTeam(req.userId!);
 
+  let targetClinicId = careTeam.clinicId ? String(careTeam.clinicId) : null;
+  let targetAudiologistId = careTeam.audiologistId ? String(careTeam.audiologistId) : null;
+
+  if (b.clinicId) {
+    if (!isValidObjectId(b.clinicId)) throw badRequest('Please select a valid registered clinic.');
+    const exists = await Clinic.exists({ _id: b.clinicId });
+    if (!exists) throw badRequest('The selected clinic was not found.');
+    // If patient explicitly switched to another clinic, don't attach an audiologist from a different clinic
+    if (targetClinicId !== b.clinicId) {
+      targetAudiologistId = null;
+    }
+    targetClinicId = b.clinicId;
+  }
+
+  if (b.audiologistId && isValidObjectId(b.audiologistId)) {
+    targetAudiologistId = b.audiologistId;
+  }
+
+  if (!targetClinicId) {
+    throw badRequest('Please select a registered clinic to receive your hearing-aid report.');
+  }
+
+  // If no specific doctor was chosen and the clinic has a single verified specialist, link them automatically
+  if (!targetAudiologistId) {
+    const clinicAuds = await Audiologist.find(
+      { clinic: targetClinicId, isActive: true, verifiedAt: { $ne: null } },
+      { _id: 1 },
+    )
+      .limit(2)
+      .lean();
+    if (clinicAuds.length === 1) {
+      targetAudiologistId = String(clinicAuds[0]._id);
+    }
+  }
+
   // Ensure user is flagged as a hearing-aid user
   await User.updateOne({ _id: req.userId }, { $set: { usesHearingAid: true } });
 
   const doc = await HearingAidCheck.create({
     patient: req.userId,
-    audiologist: careTeam.audiologistId,
-    clinic: careTeam.clinicId,
+    audiologist: targetAudiologistId,
+    clinic: targetClinicId,
     dailyHours: b.dailyHours,
     comfort: b.comfort,
     sound: b.sound,
@@ -362,25 +541,44 @@ followupRouter.post('/me/hearing-aid-checks', validate(hearingAidCheckSchema), a
     otherProblemNote: b.otherProblemNote ?? '',
   });
 
-  const spUserId = await findSpecialistUserId(careTeam.audiologistId);
-  if (spUserId && (b.problems.length > 0 || b.comfort === 'very_uncomfortable')) {
+  const populated = await HearingAidCheck.findById(doc._id)
+    .populate('clinic', 'name')
+    .populate('audiologist', 'name')
+    .lean();
+
+  const specialistUserIds = await findClinicSpecialistUserIds(targetClinicId, targetAudiologistId);
+  if (specialistUserIds.length > 0) {
     const patient = await User.findById(req.userId, { name: 1, phone: 1 }).lean();
     const who = patient?.name || patient?.phone || 'Patient';
-    void notifyUser(spUserId, {
-      type: 'hearing_aid_alert',
-      title: `Hearing-aid problem reported: ${who}`,
-      body: b.problems.length ? b.problems.join(', ') : `Comfort: ${b.comfort}`,
-      data: { hearingAidCheckId: String(doc._id) },
-      push: true,
-    }).catch(() => {});
+    const summary = b.problems.length
+      ? b.problems.map((p) => p.replace(/_/g, ' ')).join(', ')
+      : b.sound !== 'clear'
+        ? `Sound: ${b.sound.replace(/_/g, ' ')}`
+        : `Comfort: ${b.comfort.replace(/_/g, ' ')}`;
+    await Promise.all(
+      specialistUserIds.map((spUserId) =>
+        notifyUser(spUserId, {
+          type: 'hearing_aid_alert',
+          title: `Hearing-aid report: ${who}`,
+          body: summary,
+          data: { hearingAidCheckId: String(doc._id) },
+          push: true,
+        }).catch(() => {}),
+      ),
+    );
   }
 
-  res.status(201).json(ok(serializeHearingAidCheck(doc)));
+  res.status(201).json(ok(serializeHearingAidCheck(populated ?? doc)));
 });
 
 // GET /api/v1/me/hearing-aid-checks
 followupRouter.get('/me/hearing-aid-checks', async (req, res) => {
-  const items = await HearingAidCheck.find({ patient: req.userId }).sort({ createdAt: -1 }).limit(30).lean();
+  const items = await HearingAidCheck.find({ patient: req.userId })
+    .sort({ createdAt: -1 })
+    .limit(30)
+    .populate('clinic', 'name')
+    .populate('audiologist', 'name')
+    .lean();
   res.json(ok(items.map(serializeHearingAidCheck)));
 });
 
@@ -445,23 +643,27 @@ followupRouter.get('/me/help-requests', async (req, res) => {
 });
 
 /* ------------------------------ 7. CLINICAL RECORDS (PASSPORT UPLOADS) ------------------------------ */
+const optionalDateField = z
+  .preprocess((v) => (v === '' || v === null || v === undefined ? null : v), z.coerce.date().nullable())
+  .optional();
+
 const createClinicalRecordSchema = z.object({
-  category: z.enum(['audiogram', 'ent_report', 'hearing_aid', 'follow_up_plan', 'other']).default('audiogram'),
-  title: z.string().trim().min(2).max(140),
+  category: z.enum(['audiogram', 'ent_report', 'hearing_aid', 'follow_up_plan', 'other']).optional(),
+  title: z.string().trim().max(140).optional(),
+  clinicId: z.string().trim().optional(),
   clinicName: z.string().trim().max(140).optional(),
   specialistName: z.string().trim().max(140).optional(),
-  visitDate: z.coerce.date(),
-  nextFollowUpDate: z.preprocess(
-    (v) => (v === '' || v === null || v === undefined ? null : v),
-    z.coerce.date().nullable(),
-  ).optional(),
+  visitDate: optionalDateField,
+  nextFollowUpDate: optionalDateField,
   nextFollowUpReason: z.string().trim().max(200).optional(),
   findingsNotes: z.string().trim().max(1500).optional(),
   managementPlan: z.string().trim().max(1500).optional(),
-  remindersEnabled: z.preprocess(
-    (v) => (v === 'false' || v === false ? false : true),
-    z.boolean(),
-  ).optional(),
+  remindersEnabled: z
+    .preprocess((v) => (v === 'false' || v === false ? false : true), z.boolean())
+    .optional(),
+  autoExtract: z
+    .preprocess((v) => (v === 'false' || v === false ? false : true), z.boolean())
+    .optional(),
 });
 
 // POST /api/v1/me/clinical-records/extract-hints (optional PDF date-hint helper)
@@ -481,33 +683,144 @@ followupRouter.post('/me/clinical-records/extract-hints', clinicalUpload.single(
 
 // POST /api/v1/me/clinical-records
 followupRouter.post('/me/clinical-records', clinicalUpload.single('file'), async (req, res) => {
-  const parsed = createClinicalRecordSchema.safeParse(req.body);
+  const parsed = createClinicalRecordSchema.safeParse(req.body ?? {});
   if (!parsed.success) {
     throw badRequest(parsed.error.issues[0]?.message || 'Please check the clinical report details.');
   }
   const b = parsed.data;
+  const lang = reqLang(req);
+
+  if (!req.file && (!b.title || b.title.trim().length < 2)) {
+    throw badRequest('Please attach a report file or enter a report title.');
+  }
+
   let fileMeta = null;
+  let aiExtracted = false;
+  let extracted: Awaited<ReturnType<typeof extractAndExplainClinicalDocument>>['extracted'] | null = null;
+  let initialAiSummary: Record<string, any> | null = null;
+
   if (req.file) {
     fileMeta = await savePrivateDocument(req.file.buffer, req.file.originalname, req.file.mimetype);
+
+    if (b.autoExtract !== false) {
+      try {
+        await checkAndConsumeAiQuota(req.userId!);
+        const result = await extractAndExplainClinicalDocument(
+          {
+            buffer: req.file.buffer,
+            contentType: req.file.mimetype,
+            fileName: req.file.originalname || fileMeta.fileName,
+          },
+          lang,
+        );
+        extracted = result.extracted;
+        initialAiSummary = { [lang]: result.explanation };
+        aiExtracted = true;
+      } catch {
+        // Never fail the patient's upload if AI is unavailable or quota is reached.
+        // Fall back to lightweight PDF date hints if available.
+        if (req.file.mimetype === 'application/pdf') {
+          try {
+            const pdfData = await pdfParse(req.file.buffer);
+            const hints = extractDateHintsFromText(pdfData.text || '');
+            extracted = {
+              title: '',
+              category: 'audiogram',
+              clinicName: '',
+              specialistName: '',
+              visitDate: hints.suggestedVisitDate,
+              nextFollowUpDate: hints.suggestedFollowUpDate,
+              nextFollowUpReason: '',
+              findingsNotes: '',
+              managementPlan: '',
+            };
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+  }
+
+  const fallbackTitle = req.file?.originalname
+    ? req.file.originalname.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim().slice(0, 120)
+    : '';
+  const finalTitle =
+    b.title?.trim() ||
+    extracted?.title?.trim() ||
+    fallbackTitle ||
+    (lang === 'sw' ? 'Ripoti ya Kliniki ya Usikivu' : 'Hearing Clinic Report');
+
+  const parsedExtractedVisit = extracted?.visitDate ? new Date(`${extracted.visitDate}T00:00:00Z`) : null;
+  const parsedExtractedNext = extracted?.nextFollowUpDate
+    ? new Date(`${extracted.nextFollowUpDate}T00:00:00Z`)
+    : null;
+
+  const addUtcMonths = (base: Date, months: number) => {
+    const year = base.getUTCFullYear();
+    const month = base.getUTCMonth() + months;
+    const day = base.getUTCDate();
+    const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+    return new Date(Date.UTC(year, month, Math.min(day, lastDay)));
+  };
+
+  const finalVisitDate =
+    b.visitDate ??
+    (parsedExtractedVisit && !Number.isNaN(parsedExtractedVisit.getTime()) ? parsedExtractedVisit : new Date());
+  const finalNextFollowUpDate =
+    b.nextFollowUpDate !== undefined
+      ? b.nextFollowUpDate
+      : parsedExtractedNext && !Number.isNaN(parsedExtractedNext.getTime())
+        ? parsedExtractedNext
+        : addUtcMonths(finalVisitDate, 3);
+
+  let matchedClinic: { _id: any; name: string } | null = null;
+  if (b.clinicId && isValidObjectId(b.clinicId)) {
+    matchedClinic = await Clinic.findById(b.clinicId, { name: 1 }).lean();
+  }
+  const rawClinicName = b.clinicName?.trim() || extracted?.clinicName || '';
+  if (!matchedClinic && rawClinicName) {
+    matchedClinic = await matchRegisteredClinic(rawClinicName);
   }
 
   const doc = await ClinicalRecord.create({
     patient: req.userId,
+    clinic: matchedClinic?._id ?? null,
     source: 'patient_upload',
-    category: b.category,
-    title: b.title,
-    clinicName: b.clinicName ?? '',
-    specialistName: b.specialistName ?? '',
-    visitDate: b.visitDate,
-    nextFollowUpDate: b.nextFollowUpDate ?? null,
-    nextFollowUpReason: b.nextFollowUpReason ?? '',
-    findingsNotes: b.findingsNotes ?? '',
-    managementPlan: b.managementPlan ?? '',
+    category: b.category ?? extracted?.category ?? 'audiogram',
+    title: finalTitle,
+    clinicName: matchedClinic?.name || rawClinicName,
+    specialistName: b.specialistName?.trim() || extracted?.specialistName || '',
+    visitDate: finalVisitDate,
+    nextFollowUpDate: finalNextFollowUpDate,
+    nextFollowUpReason: b.nextFollowUpReason?.trim() || extracted?.nextFollowUpReason || '',
+    findingsNotes: b.findingsNotes?.trim() || extracted?.findingsNotes || '',
+    managementPlan: b.managementPlan?.trim() || extracted?.managementPlan || '',
     remindersEnabled: b.remindersEnabled ?? true,
     file: fileMeta,
+    aiExtraction: initialAiSummary,
   });
 
-  res.status(201).json(ok(serializeClinicalRecord(doc)));
+  if (matchedClinic && finalNextFollowUpDate) {
+    const specialistUserIds = await findClinicSpecialistUserIds(matchedClinic._id);
+    if (specialistUserIds.length > 0) {
+      const patient = await User.findById(req.userId, { name: 1, phone: 1 }).lean();
+      const who = patient?.name || patient?.phone || 'Patient';
+      await Promise.all(
+        specialistUserIds.map((spUserId) =>
+          notifyUser(spUserId, {
+            type: 'check_in',
+            title: `New client follow-up linked: ${who}`,
+            body: `${finalTitle} · Follow-up on ${finalNextFollowUpDate.toISOString().slice(0, 10)}`,
+            data: { clinicalRecordId: String(doc._id) },
+            push: true,
+          }).catch(() => {}),
+        ),
+      );
+    }
+  }
+
+  res.status(201).json({ data: serializeClinicalRecord(doc), aiExtracted });
 });
 
 // GET /api/v1/me/clinical-records
@@ -515,6 +828,7 @@ followupRouter.get('/me/clinical-records', async (req, res) => {
   const items = await ClinicalRecord.find({ patient: req.userId })
     .sort({ visitDate: -1, createdAt: -1 })
     .limit(50)
+    .populate('clinic', 'name')
     .lean();
   res.json(ok(items.map(serializeClinicalRecord)));
 });
@@ -522,7 +836,9 @@ followupRouter.get('/me/clinical-records', async (req, res) => {
 // GET /api/v1/me/clinical-records/:id
 followupRouter.get('/me/clinical-records/:id', async (req, res) => {
   if (!isValidObjectId(req.params.id)) throw notFound('Clinical record not found.');
-  const doc = await ClinicalRecord.findOne({ _id: req.params.id, patient: req.userId }).lean();
+  const doc = await ClinicalRecord.findOne({ _id: req.params.id, patient: req.userId })
+    .populate('clinic', 'name')
+    .lean();
   if (!doc) throw notFound('Clinical record not found.');
   res.json(ok(serializeClinicalRecord(doc)));
 });
@@ -531,6 +847,8 @@ followupRouter.get('/me/clinical-records/:id', async (req, res) => {
 const updateClinicalRecordSchema = z.object({
   title: z.string().trim().min(2).max(140).optional(),
   category: z.enum(['audiogram', 'ent_report', 'hearing_aid', 'follow_up_plan', 'other']).optional(),
+  clinicId: z.string().trim().nullable().optional(),
+  audiologistId: z.string().trim().nullable().optional(),
   clinicName: z.string().trim().max(140).optional(),
   specialistName: z.string().trim().max(140).optional(),
   visitDate: z.coerce.date().optional(),
@@ -554,9 +872,47 @@ followupRouter.patch('/me/clinical-records/:id', validate(updateClinicalRecordSc
     doc.nextFollowUpDate = b.nextFollowUpDate;
     doc.set('reminders', { sent7d: false, sent24h: false, sentDayOf: false });
   }
+  if (b.clinicId !== undefined) {
+    if (b.clinicId === null || b.clinicId === '') {
+      doc.clinic = null;
+      doc.audiologist = null;
+    } else {
+      if (!isValidObjectId(b.clinicId)) throw badRequest('Invalid clinic selected.');
+      const foundClinic = await Clinic.findById(b.clinicId, { name: 1 }).lean();
+      if (!foundClinic) throw notFound('Selected clinic not found.');
+      doc.clinic = foundClinic._id;
+      doc.clinicName = foundClinic.name;
+      if (b.audiologistId && isValidObjectId(b.audiologistId)) {
+        const foundAud = await Audiologist.findOne(
+          { _id: b.audiologistId, clinic: foundClinic._id, isActive: true, verifiedAt: { $ne: null } },
+          { name: 1 },
+        ).lean();
+        if (foundAud) {
+          doc.audiologist = foundAud._id;
+          doc.specialistName = foundAud.name;
+        }
+      } else {
+        const clinicAuds = await Audiologist.find(
+          { clinic: foundClinic._id, isActive: true, verifiedAt: { $ne: null } },
+          { name: 1 },
+        )
+          .limit(2)
+          .lean();
+        if (clinicAuds.length === 1) {
+          doc.audiologist = clinicAuds[0]._id;
+          doc.specialistName = clinicAuds[0].name;
+        } else {
+          doc.audiologist = null;
+        }
+      }
+    }
+  } else if (b.clinicName !== undefined) {
+    doc.clinicName = b.clinicName;
+    const matched = await matchRegisteredClinic(b.clinicName);
+    doc.clinic = matched ? matched._id : null;
+  }
   if (b.title !== undefined) doc.title = b.title;
   if (b.category !== undefined) doc.category = b.category;
-  if (b.clinicName !== undefined) doc.clinicName = b.clinicName;
   if (b.specialistName !== undefined) doc.specialistName = b.specialistName;
   if (b.visitDate !== undefined) doc.visitDate = b.visitDate;
   if (b.nextFollowUpReason !== undefined) doc.nextFollowUpReason = b.nextFollowUpReason;
@@ -565,7 +921,8 @@ followupRouter.patch('/me/clinical-records/:id', validate(updateClinicalRecordSc
   if (b.remindersEnabled !== undefined) doc.remindersEnabled = b.remindersEnabled;
 
   await doc.save();
-  res.json(ok(serializeClinicalRecord(doc)));
+  const populated = await ClinicalRecord.findById(doc._id).populate('clinic', 'name').lean();
+  res.json(ok(serializeClinicalRecord(populated ?? doc)));
 });
 
 // DELETE /api/v1/me/clinical-records/:id

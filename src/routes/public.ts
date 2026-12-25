@@ -5,7 +5,7 @@ import { isValidObjectId } from 'mongoose';
 import rateLimit from 'express-rate-limit';
 import { config } from '../config';
 import {
-  Appointment, Article, Audiologist, Notification, Region, RefreshToken, Service, SpecialistApplication, Topic, User,
+  Appointment, Article, Audiologist, Clinic, Notification, Region, RefreshToken, Service, SpecialistApplication, Topic, User,
 } from '../models';
 import { optionalUser, requirePhoneVerified, requireUser, validate, zodToError } from '../middleware';
 import { AppError, badRequest, conflict, notFound } from '../utils/errors';
@@ -257,6 +257,71 @@ publicRouter.get('/services', async (req, res) => {
       icon: s.icon, forChildren: s.forChildren,
     }))),
   );
+});
+
+publicRouter.get('/clinics', async (req, res) => {
+  const q = req.query as Record<string, string>;
+  const search = q.q?.trim().toLowerCase() ?? '';
+
+  // Only return clinics that have at least one active, verified doctor / audiologist / ENT
+  const auds = await Audiologist.find({
+    isActive: true,
+    verifiedAt: { $ne: null },
+    clinic: { $ne: null },
+  })
+    .sort({ name: 1 })
+    .populate({ path: 'clinic', populate: { path: 'region', select: 'name' } })
+    .lean();
+
+  const byClinic = new Map<
+    string,
+    {
+      id: string;
+      name: string;
+      regionName: string;
+      district: string;
+      addressLine: string;
+      phone: string;
+      whatsapp: string;
+      specialists: Array<{ id: string; name: string; title: string }>;
+    }
+  >();
+
+  for (const a of auds as any[]) {
+    const c = a.clinic;
+    if (!c?._id) continue;
+    const cid = String(c._id);
+    if (!byClinic.has(cid)) {
+      byClinic.set(cid, {
+        id: cid,
+        name: c.name,
+        regionName: c.region?.name ?? '',
+        district: c.district ?? '',
+        addressLine: c.addressLine ?? '',
+        phone: c.phone ?? '',
+        whatsapp: c.whatsapp ?? '',
+        specialists: [],
+      });
+    }
+    byClinic.get(cid)!.specialists.push({
+      id: String(a._id),
+      name: a.name,
+      title: a.title || 'Audiologist',
+    });
+  }
+
+  let list = [...byClinic.values()].sort((a, b) => a.name.localeCompare(b.name));
+  if (search) {
+    list = list.filter(
+      (c) =>
+        c.name.toLowerCase().includes(search) ||
+        c.district.toLowerCase().includes(search) ||
+        c.regionName.toLowerCase().includes(search) ||
+        c.specialists.some((s) => s.name.toLowerCase().includes(search)),
+    );
+  }
+
+  res.json(ok(list.slice(0, 100)));
 });
 
 /* ------------------------------ audiologists ------------------------------ */
